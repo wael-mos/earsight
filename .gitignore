@@ -1,0 +1,8 @@
+node_modules/
+dist*/
+rust-dsp/pkg/
+target/
+bench/models/
+bench/results/
+AGENTS.md
+HANDOFF.md

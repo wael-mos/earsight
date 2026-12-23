@@ -1,0 +1,128 @@
+import { loadState, nextState, saveState, STOPPED } from './engine-state.ts';
+import {
+  describeError,
+  type BackgroundCommand,
+  type EngineCommand,
+  type EngineEvent,
+  type Message,
+  type Reply,
+} from './messages.ts';
+import { loadSettings } from './settings.ts';
+
+let tasks: Promise<unknown> = Promise.resolve();
+/** Runs state changes one after another, so that none overwrites another. */
+function inOrder<T>(task: () => Promise<T>): Promise<T> {
+  const result = tasks.then(task);
+  tasks = result.catch(() => undefined);
+  return result;
+}
+
+async function ensureEngine(): Promise<void> {
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+  });
+  if (contexts.length > 0) return;
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    reasons: [chrome.offscreen.Reason.USER_MEDIA],
+    justification: 'Captures the audio of the tab you caption and transcribes it on this computer.',
+  });
+}
+
+async function tellEngine(command: EngineCommand): Promise<void> {
+  const reply = await chrome.runtime.sendMessage<EngineCommand, Reply>(command);
+  if (!reply.ok) throw new Error(reply.message);
+}
+
+/** Returns whether the tab shows a page that had no overlay yet. */
+async function showOverlay(tabId: number): Promise<boolean> {
+  const [page] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => globalThis.captionsInjected === true,
+  });
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+  return page?.result !== true;
+}
+
+async function start(tabId: number): Promise<void> {
+  try {
+    await showOverlay(tabId);
+  } catch (cause) {
+    throw new Error('The browser does not allow extensions on this page. Try a normal website.', { cause });
+  }
+  await ensureEngine();
+  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+  const { model, language } = await loadSettings();
+  await inOrder(() => saveState({ ...STOPPED, phase: 'starting', tabId }));
+  const settings = language === 'auto' ? { model } : { model, language };
+  await tellEngine({ target: 'engine', type: 'start', streamId, tabId, settings });
+}
+
+const stop = () => tellEngine({ target: 'engine', type: 'stop' });
+
+async function run(command: BackgroundCommand): Promise<void> {
+  try {
+    if (command.type === 'start') await start(command.tabId);
+    else if (command.type === 'stop') await stop();
+    else await tellEngine({ target: 'engine', type: 'redetect' });
+  } catch (error) {
+    await inOrder(() => saveState({ ...STOPPED, problem: describeError(error) }));
+    throw error;
+  }
+}
+
+async function relay(event: EngineEvent): Promise<void> {
+  const state = await loadState();
+  const next = nextState(state, event);
+  if (next !== state) await saveState(next);
+  if (state.tabId === undefined) return;
+  // The tab may be between pages or already closed, in which case there is nobody to show this to.
+  await chrome.tabs.sendMessage(state.tabId, { target: 'overlay', event }).catch(() => undefined);
+}
+
+chrome.runtime.onMessage.addListener((message: Message, _sender, reply: (reply: Reply) => void) => {
+  if (message.target === 'ui') {
+    void inOrder(() => relay(message));
+    return false;
+  }
+  if (message.target !== 'background') return false;
+  run(message).then(
+    () => reply({ ok: true }),
+    (error: unknown) => reply({ ok: false, message: describeError(error) }),
+  );
+  return true;
+});
+
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command !== 'toggle-captions' || tab?.id === undefined) return;
+  const tabId = tab.id;
+  void loadState()
+    .then((state) =>
+      run(
+        state.phase === 'stopped'
+          ? { target: 'background', type: 'start', tabId }
+          : { target: 'background', type: 'stop' },
+      ),
+    )
+    .catch(() => chrome.action.openPopup());
+});
+
+chrome.tabs.onUpdated.addListener((tabId, { status }) => {
+  if (status !== 'complete') return;
+  void inOrder(async () => {
+    const state = await loadState();
+    if (state.tabId !== tabId) return;
+    const isNewPage = await showOverlay(tabId).catch(async () => {
+      await saveState({ ...state, problem: 'This tab moved to another site. Stop and start again to show captions here.' });
+      return false;
+    });
+    if (!isNewPage) return;
+    await tellEngine({ target: 'engine', type: 'redetect' });
+    // The new page has not heard that captions are on, and it may have sound to hand over.
+    if (state.phase === 'listening') {
+      await chrome.tabs.sendMessage(tabId, { target: 'overlay', event: { target: 'ui', type: 'listening' } });
+    }
+  });
+});
+
+chrome.runtime.onStartup.addListener(() => void saveState(STOPPED));

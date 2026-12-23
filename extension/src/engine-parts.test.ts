@@ -1,0 +1,422 @@
+import { describe, expect, test } from 'bun:test';
+import { transcribeWith } from './caption-models.ts';
+import { pageStarts } from './caption-pages.ts';
+import { deservesRetry, judge, losesWords, nextHint, repeatsItself, wordsAfter } from './caption-quality.ts';
+import { createDetokenizer, createPieceDetokenizer } from './detokenizer.ts';
+import { EarlierPhrases } from './earlier-phrases.ts';
+import { nextState, STOPPED } from './engine-state.ts';
+import { LanguageLock } from './language-lock.ts';
+import type { VoiceTurn } from './messages.ts';
+import { modelsFor } from './models.ts';
+import { PhraseQueue } from './phrase-queue.ts';
+import { RecentAudio, SAMPLE_RATE } from './recent-audio.ts';
+import type { Transcription } from './transcriber.ts';
+import { audioOf, findRuns, likeliestClasses, splitCaption, timeSentences } from './voice-changes.ts';
+import { VoiceTracker } from './voice-tracker.ts';
+
+const spoken = (overrides: Partial<Transcription>): Transcription => ({
+  text: 'The music starts in a few minutes.',
+  segments: [{ text: ' The music starts in a few minutes.', startSeconds: 0 }],
+  tokens: [1, 2, 3, 4, 5, 6, 7, 8],
+  givesHint: true,
+  language: 'en',
+  languageProbability: 1,
+  averageLogProbability: -0.2,
+  doubtBelow: -0.7,
+  noSpeechProbability: 0.01,
+  ...overrides,
+});
+
+describe('judge', () => {
+  test('accepts clear speech and marks shaky speech', () => {
+    expect(judge(spoken({}), 3)).toBe('confident');
+    expect(judge(spoken({ averageLogProbability: -0.9 }), 3)).toBe('uncertain');
+    expect(judge(spoken({ averageLogProbability: -0.3 }), 3, -0.2)).toBe('uncertain');
+  });
+
+  test('rejects text that Whisper is likely to have invented', () => {
+    expect(judge(spoken({ text: ' ♪ ' }), 3)).toBe('rejected');
+    expect(judge(spoken({ noSpeechProbability: 0.8, averageLogProbability: -1.2 }), 3)).toBe('rejected');
+    expect(judge(spoken({ tokens: [9, 5, 6, 5, 6, 5, 6, 5, 6], noSpeechProbability: 0.5 }), 3)).toBe('rejected');
+  });
+
+  test('tells unusable words apart from silence', () => {
+    expect(judge(spoken({ tokens: [9, 5, 6, 5, 6, 5, 6, 5, 6] }), 3)).toBe('garbled');
+    expect(judge(spoken({ text: 'word '.repeat(40) }), 3)).toBe('garbled');
+  });
+
+  test('keeps a stock phrase that was probably said', () => {
+    expect(judge(spoken({ text: 'Thank you.', noSpeechProbability: 0.5 }), 1)).toBe('rejected');
+    expect(judge(spoken({ text: 'Thank you.' }), 1)).toBe('uncertain');
+    expect(judge(spoken({ text: 'Thank you.', noSpeechProbability: undefined }), 1)).toBe('confident');
+  });
+
+  test('keeps natural repetition', () => {
+    expect(judge(spoken({ text: 'no no no', tokens: [7, 7, 7] }), 1)).toBe('confident');
+  });
+});
+
+test('losesWords spots a final text that drops what was already heard', () => {
+  const live = 'Sun Tzu said, In the practical art of war, the best thing';
+  expect(losesWords('Sun Tzu said,', live)).toBe(true);
+  expect(losesWords('Sun Tzu said: in the practical art of war', live)).toBe(false);
+  expect(losesWords('Thank you.', '')).toBe(false);
+  expect(losesWords('Sun Tzu said, In the', live, 0.5)).toBe(false);
+});
+
+test('repeatsItself spots a phrase said twice in a row', () => {
+  expect(repeatsItself('if five to one, to attack him, and to attack him.')).toBe(true);
+  expect(repeatsItself('to attack him, to attack him')).toBe(true);
+  expect(repeatsItself('ten to the one, to surround him, if five to one, to attack him')).toBe(false);
+  expect(repeatsItself('no, no, no')).toBe(false);
+});
+
+test('deservesRetry picks stumbles, not silence', () => {
+  expect(deservesRetry(spoken({ text: 'to attack him, to attack him' }), 3)).toBe(true);
+  expect(deservesRetry(spoken({ text: 'word '.repeat(40) }), 3)).toBe(true);
+  expect(deservesRetry(spoken({ text: '' }), 3)).toBe(false);
+  expect(deservesRetry(spoken({}), 3)).toBe(false);
+});
+
+describe('VoiceTracker', () => {
+  const anna = new Float32Array([1, 0.1, 0]);
+  const ben = new Float32Array([0, 1, 0.1]);
+
+  test('numbers voices in the order they speak and finds them again', () => {
+    const voices = new VoiceTracker();
+    expect(voices.learn(anna)).toBe(0);
+    expect(voices.learn(ben)).toBe(1);
+    expect(voices.learn(new Float32Array([3, 0, 0.3]))).toBe(0);
+    expect(voices.recognise(ben)).toBe(1);
+    voices.reset();
+    expect(voices.learn(ben)).toBe(0);
+  });
+
+  test('two voices in one phrase are never the same person', () => {
+    const voices = new VoiceTracker();
+    voices.learn(anna);
+    expect(voices.learn(anna, new Set([0]))).toBe(1);
+  });
+
+  test('a few words go to a voice that is only similar', () => {
+    const voices = new VoiceTracker();
+    voices.learn(anna);
+    const unclear = new Float32Array([0.4, 0, 0.9]);
+    expect(voices.recognise(unclear)).toBeUndefined();
+    expect(voices.guess(unclear)).toBe(0);
+    expect(voices.guess(unclear, new Set([0]))).toBeUndefined();
+  });
+
+  test('recognising an unknown voice does not add it', () => {
+    const voices = new VoiceTracker();
+    voices.learn(anna);
+    expect(voices.recognise(ben)).toBeUndefined();
+    expect(voices.learn(ben)).toBe(1);
+  });
+});
+
+describe('voice changes', () => {
+  /** One digit per frame of 0.1 s: 0 is silence, 1 to 3 one voice, 4 to 6 two voices at once. */
+  const framesOf = (digits: string) => [...digits].map(Number);
+  const runsIn = (digits: string) =>
+    findRuns(framesOf(digits), digits.length / 10).map(({ voice, startSeconds, endSeconds }) => [
+      voice,
+      Number(startSeconds.toFixed(2)),
+      Number(endSeconds.toFixed(2)),
+    ]);
+
+  test('likeliestClasses picks the best class of each frame', () => {
+    expect(likeliestClasses(new Float32Array([-1, -3, -2, -9, -8, -4]), 3)).toEqual([0, 2]);
+  });
+
+  test('findRuns separates voices and ignores pauses, overlaps and blips', () => {
+    expect(runsIn('1111100222221111')).toEqual([[1, 0, 0.5], [2, 0.7, 1.2], [1, 1.2, 1.6]]);
+    expect(runsIn('1111144422222')).toEqual([[1, 0, 0.5], [2, 0.8, 1.3]]);
+    expect(runsIn('1111122001111')).toEqual([[1, 0, 1.3]]);
+  });
+
+  test('audioOf joins what one voice says alone', () => {
+    const samples = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect([...audioOf(1, samples, [1, 2, 4, 1])]).toEqual([1, 2, 7, 8]);
+  });
+
+  const segments = [
+    { text: ' Where does it hurt?', startSeconds: 0 },
+    { text: ' My arm.', startSeconds: 1.5 },
+    { text: ' Since when?', startSeconds: 2.4 },
+  ];
+  const text = 'Where does it hurt? My arm. Since when?';
+  const split = (...turns: [number, number][]) =>
+    splitCaption(segments, turns.map(([startSeconds, speaker]) => ({ startSeconds, speaker })), 4).map(
+      ({ start, speaker }) => [text.slice(start), speaker],
+    );
+
+  test('splitCaption gives every part its own speaker', () => {
+    expect(split([0, 0], [1.4, 1], [2.5, 0])).toEqual([[text, 0], ['My arm. Since when?', 1], ['Since when?', 0]]);
+  });
+
+  test('splitCaption names the main speaker when a change has no place in the text', () => {
+    expect(split([0, 0], [0.6, 1])).toEqual([[text, 1]]);
+    expect(split([0, 0], [3.2, 1])).toEqual([[text, 0]]);
+    expect(splitCaption(segments, [], 4)).toEqual([{ start: 0, speaker: undefined }]);
+  });
+
+  const turnsAt = (...seconds: number[]): VoiceTurn[] => seconds.map((startSeconds, speaker) => ({ startSeconds, speaker }));
+
+  test('timeSentences finds the sentence that starts at a voice change', async () => {
+    const heard: Record<number, string> = { 1.4: 'Where does it hurt my', 2.5: 'Where does it hurt? My arm.' };
+    expect(await timeSentences(text, turnsAt(0, 1.4, 2.5), async (seconds) => heard[seconds]!)).toEqual([
+      { text: 'Where does it hurt? ', startSeconds: 0 },
+      { text: 'My arm. ', startSeconds: 1.4 },
+      { text: 'Since when?', startSeconds: 2.5 },
+    ]);
+    expect(await timeSentences('痛いですか？腕です。', turnsAt(0, 1), async () => '痛いですか？')).toEqual([
+      { text: '痛いですか？', startSeconds: 0 },
+      { text: '腕です。', startSeconds: 1 },
+    ]);
+  });
+
+  test('timeSentences leaves out a change in the middle of a sentence', async () => {
+    const long = 'I went to the market and bought some apples. Then home.';
+    expect(await timeSentences(long, turnsAt(0, 1), async () => 'I went to')).toEqual([{ text: long, startSeconds: 0 }]);
+  });
+});
+
+test('RecentAudio keeps phrases where they were said', () => {
+  const recent = new RecentAudio();
+  recent.add(new Float32Array(SAMPLE_RATE).fill(1), 100);
+  const heard = recent.add(new Float32Array(SAMPLE_RATE).fill(2), 103);
+  const secondsAgo = (seconds: number) => heard[heard.length - Math.round(seconds * SAMPLE_RATE)];
+  expect([0.5, 1.5, 3.5, 4.5].map(secondsAgo)).toEqual([2, 0, 1, 0]);
+  expect(recent.add(new Float32Array(SAMPLE_RATE).fill(3), 500).filter((sample) => sample !== 0)).toHaveLength(SAMPLE_RATE);
+});
+
+test('nextHint skips tiny captions and forgets after a doubtful one or a guessed language', () => {
+  const earlier = [1, 2, 3, 4, 5, 6];
+  const caption = [7, 8, 9, 10, 11];
+  expect(nextHint(earlier, spoken({ tokens: caption }), 'confident')).toEqual(caption);
+  expect(nextHint(earlier, spoken({ tokens: [7, 8] }), 'confident')).toEqual(earlier);
+  expect(nextHint(earlier, spoken({ tokens: caption }), 'uncertain')).toEqual([]);
+  expect(nextHint(earlier, spoken({ tokens: caption, languageProbability: 0.3 }), 'confident')).toEqual([]);
+  expect(nextHint(earlier, spoken({ tokens: caption, givesHint: false }), 'confident')).toEqual([]);
+});
+
+test('wordsAfter keeps the live words that come after a cut', () => {
+  expect(wordsAfter('to capture a regiment,', 'to capture a regiment a detachment or')).toBe('a detachment or');
+  expect(wordsAfter('to capture a regiment', 'to capture a')).toBe('');
+});
+
+describe('LanguageLock', () => {
+  const heard = (language: string, probability: number) => new Map([[language, probability], ['other', 1 - probability]]);
+
+  test('sure phrases outweigh more unsure ones and lock the language', () => {
+    const lock = new LanguageLock(undefined);
+    for (const probability of [0.73, 0.59, 0.64, 0.64]) {
+      expect(lock.observe(heard('en', probability)).language).toBe('en');
+    }
+    expect(lock.current).toBeUndefined();
+    expect(lock.observe(heard('es', 1))).toEqual({ language: 'es', probability: 1 });
+    expect(lock.current).toBeUndefined();
+    lock.observe(heard('es', 1));
+    expect(lock.current).toBe('es');
+    lock.redetect();
+    expect(lock.current).toBeUndefined();
+    expect(lock.guess(heard('en', 0.7)).language).toBe('en');
+  });
+
+  test('does not lock while two languages are almost equally likely', () => {
+    const lock = new LanguageLock(undefined);
+    for (const language of ['es', 'pt']) lock.observe(heard(language, 1));
+    for (const language of ['es', 'pt', 'es', 'pt', 'es']) lock.observe(heard(language, 0.9));
+    expect(lock.current).toBeUndefined();
+  });
+
+  test('an unsure phrase gets the leading language, and a guess is not remembered', () => {
+    const lock = new LanguageLock(undefined);
+    lock.observe(heard('es', 0.9));
+    expect(lock.observe(heard('en', 0.6)).language).toBe('es');
+    for (let i = 0; i < 5; i++) expect(lock.guess(heard('en', 0.8)).language).toBe('es');
+    expect(lock.guess(heard('en', 1)).language).toBe('en');
+    expect(lock.guess(heard('en', 0.6)).language).toBe('es');
+  });
+
+  test('a chosen language is never overridden', () => {
+    const lock = new LanguageLock('ja');
+    for (let i = 0; i < 3; i++) lock.observe(heard('en', 1));
+    expect(lock.current).toBe('ja');
+    lock.redetect();
+    expect(lock.current).toBe('ja');
+  });
+});
+
+test('modelsFor lets Whisper find the language and Cohere caption the ones it knows', () => {
+  expect(modelsFor('cohere', undefined)).toEqual(['turbo', 'cohere']);
+  expect(modelsFor('cohere', 'fr')).toEqual(['cohere']);
+  expect(modelsFor('cohere', 'ru')).toEqual(['turbo']);
+  expect(modelsFor('small', 'fr')).toEqual(['small']);
+});
+
+test('transcribeWith lets Cohere caption as soon as Whisper is sure of a language it knows', async () => {
+  const captionedBy = async (language: string, probability: number) => {
+    const model = (name: string) => ({
+      transcribe: async (request: { language: string }) => spoken({ text: `${name} ${request.language}` }),
+      release: async () => undefined,
+    });
+    const turbo = { ...model('whisper'), detectLanguage: async () => new Map() };
+    const request = { samples: new Float32Array(1), durationSeconds: 1, previousTokens: [] };
+    const { text, languageProbability } = await transcribeWith(
+      { cohere: model('cohere'), turbo },
+      'cohere',
+      { language, probability },
+      request,
+    );
+    return [text, languageProbability];
+  };
+  expect(await captionedBy('fr', 0.9)).toEqual(['cohere fr', 0.9]);
+  expect(await captionedBy('fr', 0.3)).toEqual(['whisper fr', 0.3]);
+  expect(await captionedBy('ru', 0.9)).toEqual(['whisper ru', 0.9]);
+});
+
+test('transcribeWith captions a phrase alone when Cohere writes nothing after the earlier ones', async () => {
+  const captioned = async (afterEarlier: string) => {
+    const transcribe = async ({ earlier }: { earlier?: unknown }) => spoken({ text: earlier ? afterEarlier : 'alone' });
+    const cohere = { transcribe, release: async () => undefined };
+    const earlier = { samples: new Float32Array(1), tokens: [5] };
+    const request = { samples: new Float32Array(1), durationSeconds: 2, previousTokens: [], earlier };
+    return (await transcribeWith({ cohere }, 'cohere', { language: 'es', probability: 1 }, request)).text;
+  };
+  expect(await captioned('together')).toBe('together');
+  expect(await captioned('')).toBe('alone');
+});
+
+describe('EarlierPhrases', () => {
+  const phrase = (startSeconds: number, durationSeconds: number) => ({
+    samples: new Float32Array(durationSeconds * SAMPLE_RATE).fill(startSeconds),
+    startSeconds,
+    durationSeconds,
+  });
+  const filled = (...phrases: [number, number][]) => {
+    const earlier = new EarlierPhrases();
+    for (const [start, duration] of phrases) {
+      earlier.add(phrase(start, duration), spoken({ language: 'es', tokens: [start] }));
+    }
+    return earlier;
+  };
+
+  test('gives the sound and tokens in order, with at most a short pause between phrases', () => {
+    const { samples, tokens } = filled([1, 4], [5, 3]).before(phrase(60, 5), 'es')!;
+    expect(tokens).toEqual([1, 5]);
+    expect(samples.length).toBe(7.6 * SAMPLE_RATE);
+    expect([samples[0], samples[4 * SAMPLE_RATE], samples.at(-1)]).toEqual([1, 5, 0]);
+  });
+
+  test('keeps the newest phrases that fit in 20 s with the new one', () => {
+    const earlier = filled([1, 7], [8, 7], [15, 5]);
+    expect(earlier.before(phrase(20, 8), 'es')!.tokens).toEqual([8, 15]);
+    expect(earlier.before(phrase(20, 9), 'es')!.tokens).toEqual([15]);
+  });
+
+  test('starts over in another language and after clear', () => {
+    const earlier = filled([1, 4]);
+    expect(earlier.before(phrase(5, 4), 'en')).toBeUndefined();
+    earlier.add(phrase(5, 4), spoken({ language: 'en', tokens: [9] }));
+    expect(earlier.before(phrase(9, 4), 'en')!.tokens).toEqual([9]);
+    earlier.clear();
+    expect(earlier.before(phrase(9, 4), 'en')).toBeUndefined();
+  });
+});
+
+describe('pageStarts', () => {
+  const pages = (text: string, room: number) => {
+    const starts = pageStarts(text, (start, end) => end - start <= room);
+    return starts.map((start, i) => text.slice(start, starts[i + 1]).trim());
+  };
+
+  test('keeps a caption that fits whole', () => {
+    expect(pages('Si ta vie est tracée', 30)).toEqual(['Si ta vie est tracée']);
+  });
+
+  test('makes pages about equally long', () => {
+    expect(pages('one two three four five six seven', 30)).toEqual(['one two three', 'four five six seven']);
+  });
+
+  test('prefers to end a page after punctuation', () => {
+    expect(pages('aaaa bbbb, cccc dddd eeee', 20)).toEqual(['aaaa bbbb,', 'cccc dddd eeee']);
+  });
+
+  test('does not end a page after punctuation that comes far too early', () => {
+    expect(pages('aa, bbbb cccc dddd eeee ffff', 20)).toEqual(['aa, bbbb cccc', 'dddd eeee ffff']);
+  });
+
+  test('gives a word that does not fit a page of its own, and loses nothing', () => {
+    const text = 'un anticonstitutionnellement long mot';
+    expect(pages(text, 10)).toEqual(['un', 'anticonstitutionnellement', 'long mot']);
+  });
+});
+
+describe('nextState', () => {
+  const listening = { ...STOPPED, phase: 'listening' as const, tabId: 7, skippedSeconds: 2 };
+
+  test('adds up skipped audio', () => {
+    expect(nextState(listening, { target: 'ui', type: 'skipped', seconds: 3 }).skippedSeconds).toBe(5);
+  });
+
+  test('stopping forgets the tab but keeps the reason it failed', () => {
+    const failed = nextState(listening, { target: 'ui', type: 'error', message: 'GPU lost' });
+    expect(nextState(failed, { target: 'ui', type: 'stopped' })).toEqual({ ...STOPPED, problem: 'GPU lost' });
+    expect(nextState(listening, { target: 'ui', type: 'stopped' })).toEqual(STOPPED);
+  });
+});
+
+describe('PhraseQueue', () => {
+  function setUp() {
+    const gate = Promise.withResolvers<void>();
+    const log: string[] = [];
+    const queue = new PhraseQueue<number>(
+      async (item) => {
+        await gate.promise;
+        log.push(`caption ${item}`);
+      },
+      async (item, signal) => {
+        await gate.promise;
+        log.push(signal.aborted ? `cancelled ${item}` : `preview ${item}`);
+      },
+      (item) => log.push(`replaced ${item}`),
+    );
+    return { log, queue, release: () => (gate.resolve(), queue.idle()) };
+  }
+
+  test('keeps one waiting phrase and reports what it replaces', async () => {
+    const { log, queue, release } = setUp();
+    for (const item of [1, 2, 3, 4]) queue.pushFinished(item);
+    await release();
+    expect(log).toEqual(['replaced 2', 'replaced 3', 'caption 1', 'caption 4']);
+  });
+
+  test('a finished phrase cancels the running preview and drops the waiting one', async () => {
+    const { log, queue, release } = setUp();
+    queue.pushPreview(1);
+    queue.pushPreview(2);
+    queue.pushFinished(3);
+    await release();
+    expect(log).toEqual(['cancelled 1', 'caption 3']);
+  });
+
+  test('only the newest waiting preview runs', async () => {
+    const { log, queue, release } = setUp();
+    for (const item of [1, 2, 3]) queue.pushPreview(item);
+    await release();
+    expect(log).toEqual(['preview 1', 'preview 3']);
+  });
+});
+
+test('detokenizer joins characters split across tokens', () => {
+  const detokenize = createDetokenizer({ 'Ġd': 0, 'Ã': 1, '©': 2, jÃ: 3, ł: 4 });
+  expect(detokenize([0, 1, 2, 3])).toStartWith(' dé');
+});
+
+test('piece detokenizer restores spaces and lone bytes and drops special tokens', () => {
+  const vocab = { '▁d': 0, '<0xC3>': 1, '<0xA9>': 2, 'jà': 3, '<|fr|>': 4 };
+  const detokenize = createPieceDetokenizer({ model: { vocab }, added_tokens: [{ id: 4 }] });
+  expect(detokenize([4, 0, 1, 2, 3])).toBe(' déjà');
+});

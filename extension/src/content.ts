@@ -1,0 +1,83 @@
+import { AheadFeeder } from './ahead-feeder.ts';
+import type { BackgroundCommand, EngineCommand, EngineEvent, Message } from './messages.ts';
+import { Overlay } from './overlay.ts';
+import { loadSettings, onSettingsChanged } from './settings.ts';
+import { adapterFor } from './site-adapters.ts';
+
+type Upcoming = Extract<EngineEvent, { type: 'upcoming' }>;
+
+const PROBLEM_VISIBLE_MS = 8_000;
+
+declare global {
+  var captionsInjected: boolean | undefined;
+}
+
+let overlay: Promise<Overlay> | undefined;
+let problemShown = false;
+
+const open = () => (overlay ??= loadSettings().then((settings) => new Overlay(settings, adapterFor(location.hostname))));
+
+async function close(): Promise<void> {
+  const closing = overlay;
+  overlay = undefined;
+  (await closing)?.remove();
+}
+
+let feeder: AheadFeeder | undefined;
+/** The page that is captioned may be closing, or the extension may have been updated. */
+const tellEngine = (command: EngineCommand) => void chrome.runtime.sendMessage(command).catch(() => undefined);
+
+async function showAhead(event: Upcoming['event'], seconds: number): Promise<void> {
+  const view = await open();
+  if (event.type === 'caption') view.showCaption(event.caption, seconds);
+  else view.showSkipped(event.seconds);
+}
+
+async function show(event: EngineEvent): Promise<void> {
+  if (event.type === 'upcoming') return feeder?.onUpcoming(event);
+  if (event.type === 'stopped') {
+    feeder?.stop();
+    if (problemShown) setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
+    else await close();
+    return;
+  }
+  const view = await open();
+  problemShown = event.type === 'error';
+  switch (event.type) {
+    case 'downloading': {
+      const percent = Math.floor((event.loadedBytes / event.totalBytes) * 100);
+      return view.setStatus(`Downloading the caption model (one time only): ${percent}%`);
+    }
+    case 'loading':
+      return view.setStatus('Preparing captions…');
+    case 'listening':
+      feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds));
+      feeder.start();
+      return view.setStatus(undefined);
+    case 'preview':
+      return view.showPreview(event.preview);
+    case 'caption':
+      return view.showCaption(event.caption);
+    case 'skipped':
+      return view.showSkipped(event.seconds);
+    case 'error':
+      return view.setStatus(event.message);
+  }
+}
+
+if (!globalThis.captionsInjected) {
+  globalThis.captionsInjected = true;
+  chrome.runtime.onMessage.addListener((message: Message) => {
+    if (message.target === 'overlay') void show(message.event);
+  });
+  // Another video or an advert may be in another language. Media events do not bubble, so this listens on the way down.
+  document.addEventListener(
+    'loadedmetadata',
+    ({ target }) => {
+      if (!overlay || !(target instanceof HTMLMediaElement) || target.muted) return;
+      void chrome.runtime.sendMessage({ target: 'background', type: 'redetect' } satisfies BackgroundCommand);
+    },
+    { capture: true },
+  );
+  onSettingsChanged((settings) => void overlay?.then((view) => view.applySettings(settings)));
+}

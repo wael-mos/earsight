@@ -1,0 +1,296 @@
+import { AheadListener } from './ahead-listener.ts';
+import type { LoadedModels } from './caption-models.ts';
+import { isUnusable, judge, losesWords, wordsAfter } from './caption-quality.ts';
+import { Captioner } from './captioner.ts';
+import { loadInto } from './load-transcriber.ts';
+import {
+  describeError,
+  epochNow,
+  type AheadCommand,
+  type EngineCommand,
+  type EngineEvent,
+  type EngineSettings,
+  type Message,
+  type Reply,
+  type SpeechSegment,
+  type SpeechWorkerCommand,
+  type SpeechWorkerEvent,
+  type VoiceTurn,
+} from './messages.ts';
+import { fetchModel } from './model-cache.ts';
+import { downloadBytes, modelsFor, type ModelName } from './models.ts';
+import { MusicRemover } from './music-remover.ts';
+import { PhraseQueue } from './phrase-queue.ts';
+import { TabCapture } from './tab-capture.ts';
+import { splitCaption } from './voice-changes.ts';
+import { Voices } from './voices.ts';
+
+const publish = (event: EngineEvent) => void chrome.runtime.sendMessage(event).catch(() => undefined);
+
+function sharedPrefixLength(a: string, b: string): number {
+  let length = 0;
+  while (length < a.length && a[length] === b[length]) length++;
+  return length;
+}
+
+const speechWorker = new Worker('speech-worker.js', { type: 'module' });
+const tellWorker = (command: SpeechWorkerCommand, transfer: Transferable[] = []) =>
+  speechWorker.postMessage(command, transfer);
+
+const voices = new Voices();
+const musicRemover = new MusicRemover();
+
+let modelWork: Promise<unknown> = Promise.resolve();
+/** The models can only do one thing at a time, for the sound being played or for the sound read ahead. */
+function withModels<T>(task: () => Promise<T>): Promise<T> {
+  const result = modelWork.then(task);
+  modelWork = result.catch(() => undefined);
+  return result;
+}
+
+interface Phrase {
+  segment: SpeechSegment;
+  /** Only for finished phrases. Asked for as soon as they arrive, so that every voice is learned in order. */
+  turns?: Promise<VoiceTurn[]>;
+}
+
+/** Kept between sessions so that stopping and starting again does not reload the models. */
+const loaded: LoadedModels = {};
+
+async function loadModels(models: ModelName[], signal: AbortSignal): Promise<void> {
+  for (const model of Object.keys(loaded) as ModelName[]) {
+    if (models.includes(model)) continue;
+    await loaded[model]!.release();
+    delete loaded[model];
+  }
+  const missing = models.filter((model) => !loaded[model]);
+  const totalBytes = downloadBytes(missing);
+  const files = [];
+  for (const [i, model] of missing.entries()) {
+    const earlierBytes = downloadBytes(missing.slice(0, i));
+    const report = (modelBytes: number) =>
+      publish({ target: 'ui', type: 'downloading', loadedBytes: earlierBytes + modelBytes, totalBytes });
+    files.push(await fetchModel(model, report, signal));
+  }
+  publish({ target: 'ui', type: 'loading' });
+  for (const [i, model] of missing.entries()) {
+    signal.throwIfAborted();
+    await loadInto(loaded, model, files[i]!);
+  }
+}
+
+class Session {
+  private readonly cancelled = new AbortController();
+  private readonly queue = new PhraseQueue<Phrase>(
+    (phrase) => withModels(() => this.caption(phrase)).catch((error: unknown) => this.fail(error)),
+    ({ segment }, signal) =>
+      withModels(() => this.preview(segment, signal)).catch((error: unknown) => {
+        if (!signal.aborted) this.fail(error);
+      }),
+    ({ segment }) => {
+      this.previewText = '';
+      this.previewSpeaker = undefined;
+      publish({ target: 'ui', type: 'skipped', seconds: segment.durationSeconds });
+    },
+  );
+  private readonly captioner: Captioner;
+  /** While it is active, the sound of the tab is not captioned. */
+  private ahead: AheadListener | undefined;
+  private readonly workerStopped = Promise.withResolvers<void>();
+  private listening = false;
+  private previewText = '';
+  private previewSeconds = 0;
+  private previewSpeaker: number | undefined;
+  /** Settles once models are loaded and the speech worker is listening. */
+  private ready: Promise<void> = Promise.resolve();
+
+  private constructor(
+    private readonly capture: TabCapture,
+    private readonly settings: EngineSettings,
+    readonly tabId: number,
+  ) {
+    this.captioner = this.newCaptioner();
+  }
+
+  /** The capture ID expires within seconds, so the tab is captured before any model is downloaded. */
+  static async open(streamId: string, settings: EngineSettings, tabId: number): Promise<Session> {
+    const session = new Session(await TabCapture.open(streamId, () => enqueue(stop)), settings, tabId);
+    session.ready = session.prepare().catch((error: unknown) => {
+      if (session.cancelled.signal.aborted) return;
+      publish({ target: 'ui', type: 'error', message: describeError(error) });
+      enqueue(stop);
+    });
+    return session;
+  }
+
+  private async prepare(): Promise<void> {
+    const { signal } = this.cancelled;
+    await loadModels(modelsFor(this.settings.model, this.settings.language), signal);
+    signal.throwIfAborted();
+    this.listening = true;
+    voices.reset();
+    const audio = this.capture.listen();
+    tellWorker({ type: 'start', audio, sampleRate: this.capture.sampleRate }, [audio]);
+    publish({ target: 'ui', type: 'listening' });
+  }
+
+  onWorkerEvent(event: SpeechWorkerEvent): void {
+    const ignored = event.type === 'speech' || event.type === 'preview' || event.type === 'skipped';
+    if (ignored && this.ahead?.active) return;
+    switch (event.type) {
+      case 'speech':
+        this.queue.pushFinished({ segment: event.segment, turns: voices.identify(event.segment) });
+        break;
+      case 'preview':
+        this.queue.pushPreview({ segment: event.segment });
+        break;
+      case 'skipped':
+        publish({ target: 'ui', type: 'skipped', seconds: event.seconds });
+        break;
+      case 'stopped':
+        this.workerStopped.resolve();
+        break;
+      case 'error':
+        this.workerStopped.resolve();
+        publish({ target: 'ui', type: 'error', message: event.message });
+        enqueue(stop);
+    }
+  }
+
+  redetect(): void {
+    this.captioner.redetect();
+    this.ahead?.captioner.redetect();
+  }
+
+  /** The page of the tab hands over sound that has not been played yet. */
+  async hearAhead(command: AheadCommand): Promise<void> {
+    if (!this.listening) return;
+    if (command.type === 'ahead-pause') return this.ahead?.pause();
+    if (command.type === 'ahead-end') return this.ahead?.end();
+    if (this.ahead?.stream !== command.stream) {
+      await this.ahead?.close();
+      this.ahead = new AheadListener(command.stream, this.newCaptioner(), voices, publish, {
+        withModels,
+        failed: (error) => this.fail(error),
+      });
+    }
+    this.ahead.hear(command);
+  }
+
+  private newCaptioner(): Captioner {
+    return new Captioner(loaded, musicRemover, this.settings, (language) =>
+      publish({ target: 'ui', type: 'language', language }),
+    );
+  }
+
+  async close(): Promise<void> {
+    this.cancelled.abort();
+    await this.capture.close();
+    await this.ready;
+    if (!this.listening) return;
+    await this.ahead?.close();
+    tellWorker({ type: 'stop' });
+    await this.workerStopped.promise;
+    await this.queue.idle();
+  }
+
+  private async caption({ segment: heard, turns }: Phrase): Promise<void> {
+    if (this.ahead?.active) return;
+    const written = await this.captioner.write(heard);
+    const { segment, result, verdict } = written;
+    const { durationSeconds, startSeconds, detectedAt, capped } = segment;
+    // Words the viewer has already seen must not vanish, so a bad final result falls back to them.
+    const coverage = durationSeconds / this.previewSeconds;
+    const unusable = isUnusable(verdict);
+    const keepLive = unusable || losesWords(result.text, this.previewText, coverage);
+    const text = keepLive ? this.previewText : result.text;
+    const liveRest = capped ? wordsAfter(text, this.previewText) : '';
+    const uncertain = keepLive || verdict === 'uncertain';
+    const heardTurns = (await turns) ?? [];
+    this.previewText = '';
+    this.previewSpeaker = undefined;
+    // The live words have no times, so there is no telling where a change falls in them.
+    const parts = keepLive
+      ? splitCaption([], heardTurns, durationSeconds)
+      : await this.captioner.split(written, heardTurns);
+    this.captioner.remember(written, keepLive && !unusable ? 'uncertain' : verdict);
+    if (text === '') {
+      if (verdict === 'garbled') publish({ target: 'ui', type: 'skipped', seconds: durationSeconds });
+      return;
+    }
+    const { language } = result;
+    const latencyMs = epochNow() - detectedAt;
+    publish({
+      target: 'ui',
+      type: 'caption',
+      caption: { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs },
+    });
+    if (liveRest) this.publishPreview(liveRest, this.previewSeconds - durationSeconds, detectedAt);
+  }
+
+  private async preview(heard: SpeechSegment, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (this.ahead?.active) return;
+    const { segment, guess } = await this.captioner.prepare(heard, signal);
+    const [result, speaker] = await Promise.all([
+      this.captioner.transcribe(segment, guess, signal),
+      this.previewSpeaker ?? voices.recognise(segment),
+    ]);
+    signal.throwIfAborted();
+    this.previewSpeaker = speaker;
+    if (judge(result, segment.durationSeconds) !== 'confident') return;
+    if (losesWords(result.text, this.previewText)) return;
+    this.publishPreview(result.text, segment.durationSeconds, segment.detectedAt);
+  }
+
+  private publishPreview(text: string, seconds: number, heardAt: number): void {
+    const stableLength = sharedPrefixLength(text, this.previewText);
+    this.previewText = text;
+    this.previewSeconds = seconds;
+    const latencyMs = epochNow() - heardAt;
+    publish({ target: 'ui', type: 'preview', preview: { text, stableLength, speaker: this.previewSpeaker, latencyMs } });
+  }
+
+  private fail(error: unknown): void {
+    publish({ target: 'ui', type: 'error', message: `Transcription failed: ${describeError(error)}` });
+    enqueue(stop);
+  }
+}
+
+let session: Session | undefined;
+
+speechWorker.onmessage = ({ data }: MessageEvent<SpeechWorkerEvent>) => session?.onWorkerEvent(data);
+
+async function stop(): Promise<void> {
+  if (!session) return;
+  await session.close();
+  session = undefined;
+  publish({ target: 'ui', type: 'stopped' });
+}
+
+async function run(command: EngineCommand): Promise<void> {
+  if (command.type === 'redetect') return session?.redetect();
+  if (command.type !== 'start' && command.type !== 'stop') return session?.hearAhead(command);
+  await stop();
+  if (command.type === 'start') session = await Session.open(command.streamId, command.settings, command.tabId);
+}
+
+let tasks: Promise<void> = Promise.resolve();
+function enqueue(task: () => Promise<void>): Promise<void> {
+  const result = tasks.then(task);
+  tasks = result.catch((error: unknown) =>
+    publish({ target: 'ui', type: 'error', message: describeError(error) }),
+  );
+  return result;
+}
+
+chrome.runtime.onMessage.addListener((message: Message, sender, reply: (reply: Reply) => void) => {
+  if (message.target !== 'engine') return false;
+  // Only pages send from a tab, and only the captioned one may be heard.
+  if (sender.tab && sender.tab.id !== session?.tabId) return false;
+  enqueue(() => run(message)).then(
+    () => reply({ ok: true }),
+    (error: unknown) => reply({ ok: false, message: describeError(error) }),
+  );
+  return true;
+});

@@ -1,0 +1,210 @@
+# Earsight: plan
+
+A Manifest V3 extension that captions any browser tab in real time, with YouTube as the best-supported site. Audio is captured with `tabCapture`, processed in Rust/WASM, and transcribed by Whisper on the local GPU through WebGPU, all inside a `chrome.offscreen` document.
+
+This file replaces the original blueprint. Where the two differ, this one wins.
+
+## 1. Decisions
+
+| Topic | Decision |
+|---|---|
+| Scope | Any browser tab that plays audio. Desktop apps and system audio are out: they need a screen-share prompt, which breaks "click Start and watch". |
+| Audience | Built for one PC first (Windows 11, RTX 5080). The longer-term goal is captions for deaf and hard-of-hearing people, so readability and honesty about errors are part of the MVP. |
+| Captions | Interim and final. Tentative words appear while a phrase is spoken and lock when it ends. Both are in Phase 1: waiting for the end of a phrase put captions up to 8 s behind the speech, which was too slow in real use. |
+| GPU engine | ONNX Runtime's WebGPU backend, replacing the WebNN requirement of the original blueprint. It was faster than WebNN in section 2 and needs no browser flag or launch switch. |
+| No usable GPU | Hard fail with a clear message in the popup. Whisper never runs on the CPU. |
+| Order of work | Benchmark first, then the MVP. |
+| Latency target | Under 500 ms from the end of a phrase (after the 400 ms hangover) to the final caption on screen. Interim text: about 0.5-1 s after the words are spoken. |
+
+### Requirements that never bend
+
+- No native binaries, tray apps or native messaging.
+- No processing tabs. Capture and inference live in the offscreen document.
+- No unbounded buffering. Every chunk is at most 8 s and the inference queue is bounded.
+- The captured tab always stays audible.
+
+## 2. Phase 0 results
+
+### WebNN
+
+Measured on 2026-12-18: RTX 5080 (driver 621.47), Windows 11 build 26300, onnxruntime-web 1.31.1, inside a real offscreen document. The clip is 9.7 s of clean synthetic French speech (33 tokens). These are Chrome 159 figures with both ORT's and Chromium's CPU fallback disabled, one run per row.
+
+| Model (FP16) | WebNN backend | Encoder | Per token | Whole clip | Per token, cached decoder |
+|---|---|---|---|---|---|
+| **turbo** | **DirectML** | 74 ms | 10 ms | **517 ms** | 5 ms |
+| turbo | WebGPU (default) | 128 ms | 23 ms | 1,089 ms | 27 ms |
+| small | DirectML | 14 ms | 15 ms | 569 ms | 9 ms |
+| small | WebGPU (default) | 22 ms | 54 ms | 2,118 ms | 62 ms |
+
+"Whole clip" is one encoder pass plus the full decode, without mel, VAD or messaging time. Every run produced the exact expected sentence. Helium and Edge 159 gave similar results with Chromium's fallback left enabled; turbo on DirectML took 455-517 ms across all runs.
+
+**Best WebNN option: turbo on DirectML.** It is as fast as small because it has 4 decoder layers instead of 12. Small stays available for lower memory use.
+
+What the runs established:
+
+- **Stock models work.** The split `encoder_model_fp16` and `decoder_model_fp16` files from `onnx-community` run entirely on WebNN once every dimension is pinned. The decoder re-runs a fixed 64-token window per step.
+- **500 ms is borderline today.** A cached decoder should bring the clip to about 260 ms. That is an estimate from the per-token time: the stock cached decoder cannot be used as is, because it derives token positions from the cache length. It would need a custom export.
+- **DirectML needs a launch switch.** The extension cannot set it: `--webnn-ort-ep-device=DmlExecutionProvider,0x10de,0x2c02` (the last two values identify an NVIDIA RTX 5080). Without it, Chromium picks WebGPU, which keeps up with live audio but takes about 1.1 s on this clip.
+- **TensorRT is not available.** Chrome registered no NVIDIA provider, even with its provider blocklist ignored.
+- **`deviceType: 'gpu'` is required.** `powerPreference: 'high-performance'` alone ran on the CPU in all three browsers, with no error.
+- **Memory is high.** Browser processes peaked at 8-10.5 GB of RAM with turbo and about 5 GB with small, plus about 4.2 GB and 1.8 GB of VRAM on DirectML. The benchmark loads three sessions in turn, so the extension's own peak must be measured in Phase 1.
+
+### WebGPU without WebNN
+
+Measured the same day with ONNX Runtime's own WebGPU backend, in Chrome with no flags or switches. These are full transcriptions of the same clip, median of 10 warm runs:
+
+| Model (FP16) | First token | Per token | Whole clip | Slowest run | First run after loading |
+|---|---|---|---|---|---|
+| **turbo** | 145 ms | 6 ms | **345 ms** | 460 ms | 871 ms |
+| small | 39 ms | 10 ms | 390 ms | 443 ms | 1,059 ms |
+
+Turbo on WebNN with DirectML took 422 ms when rerun minutes later. WebGPU is ahead because it accepts changing tensor shapes, so the stock cached decoder works unmodified. Turbo wrote "venu" where WebNN wrote "venus" (a homophone); the rest of the sentence was identical.
+
+Reproduce with `cd bench && bun install && bun run models && bun run bench`.
+
+### The extension on live audio
+
+Measured on 2026-12-18 with turbo in Chrome 159, one run each of under a minute. "Behind" is the age of the newest audio when interim text was ready.
+
+| Source | Interim text behind: median / 95% / worst | Final after phrase end | Browser RAM | GPU load |
+|---|---|---|---|---|
+| Twitch talk show (French) | 331 / 615 / 823 ms | 293-543 ms | 7.2 GB | 62% |
+| Audiobook MP3 (English) | 216 / 321 / 414 ms | 211-465 ms | 6.6 GB | 52% |
+
+RAM covers the whole test browser, which used about 1.6 GB on Twitch and 0.7 GB on the audio page before the model loaded. GPU load covers the whole PC, video playback included. Both are too high for ordinary computers.
+
+### Reducing memory
+
+Three ways of loading turbo, measured on 68 identical audio slices, three browser launches each. All three produced the same words on every slice.
+
+| Version | Typical time per slice | Browser RAM |
+|---|---|---|
+| Original: weights copied through WebAssembly memory | 265 ms | 6.2 GB |
+| Merged decoder file, weights as external data | 322 ms | 3.9 GB |
+| **Two decoder files, weights as external data (used)** | 274 ms | 4.0 GB |
+
+The merged decoder is not used because it was 23% slower.
+
+## 3. Data flow
+
+```text
+Browser tab --tabCapture--> OFFSCREEN DOCUMENT (reason: USER_MEDIA)
+  source --> destination                              pass-through, untouched
+  source --> AudioWorklet (copy, batch ~32 ms) --port--> DSP/VAD WORKER
+    Rust: downmix, high-pass, resample to 16 kHz, bounded buffer, chunker
+    Silero VAD on ORT's WASM (CPU) backend, and FireRedVAD for singing that Silero misses
+  finished chunk, or a copy of the phrase so far --> queue --> music taken out if it covers the voice --> Cohere or Whisper on WebGPU
+  caption --> SERVICE WORKER --tabs.sendMessage--> CONTENT SCRIPT (Shadow DOM overlay)
+POPUP <--> service worker / offscreen document (settings, download progress, telemetry)
+```
+
+Offscreen documents only get `chrome.runtime`, so captions go through the service worker and settings are sent to the offscreen document by message.
+
+## 4. Components
+
+### Rust crate (`rust-dsp/`)
+
+- Core logic has no browser bindings, so `cargo test` runs natively. `lib.rs` is a thin `wasm-bindgen` layer.
+- `resampler.rs`: stereo to mono, 80-100 Hz high-pass, 48 kHz (or the context's real rate) to 16 kHz.
+- `chunker.rs`, the segmentation state machine:
+  - starts above 0.50 speech probability with 300 ms of pre-roll;
+  - ends after 400 ms below 0.35;
+  - drops blips under 250 ms;
+  - at 8 s, cuts at the quietest frame of the last second. There is no overlap: the remainder starts the next chunk, so words are not transcribed twice.
+- `missed_voice.rs`: the rule that lets the second detector step in, see below.
+- `separation.rs`: turns 11 s of sound into the separation model's input, and its masks back into the voice.
+- `fbank.rs`: Kaldi's log-mel features, checked against `kaldi-native-fbank`. CAM++ and FireRedVAD use them.
+- `cohere.rs`: Cohere's log-mel features, checked against Hugging Face's reference output.
+- `mel.rs`: Whisper log-mel, 80 bins (small) or 128 bins (turbo), checked against Hugging Face's reference output.
+- The sample buffer is a plain bounded buffer. When full it drops the oldest audio and reports it.
+
+### Silero VAD
+
+- Each 512-sample frame is prefixed with the previous frame's last 64 samples (576 in total), and the model state is carried between frames.
+- It runs in the DSP worker with its own ORT instance, so it never waits for Whisper. The hard-fail rule does not apply to it: it is meant to run on the CPU.
+
+### Singing (`missed_voice.rs`, `music-remover.ts`)
+
+- Music hides singing from Silero: it heard 30% of the singing in 24 songs, 6% in English. FireRedVAD's live detector (2 MB, Apache 2.0, `tools/export-missed-voice.py`) hears about 90%, but also hears voices in the pauses of noisy speech. Counting it always made speech captions worse.
+- So Silero keeps deciding. FireRedVAD only counts after it has been surer than 0.8 for 2 s while Silero heard nothing, and then for 10 s. Nothing has to tell singing from speaking, which went wrong on speech with music.
+- The chunker keeps the frames of that wait, so the first line is not cut off.
+- Phrases found this way are freed from the music before captioning. `separation-worker.ts` runs `musetric/mel-band-roformer-duality-kara2-student-onnx` (Apache 2.0) on WebGPU, once per phrase, on the 11 s that end with it.
+- That model (242 MB) is downloaded and loaded when the first such phrase appears. Until then, and whenever it fails, phrases are captioned with the music. Someone who only watches speech never loads it.
+- The resampler cuts into FireRedVAD's two highest bins, so these are copied from the bin below. Without that it misses many lines.
+
+### Choosing the model (`models.ts`, `caption-models.ts`)
+
+- Cohere Transcribe 2 captions the 14 languages it knows and Whisper Turbo all others. Measured 2026-12-19 on 96 new clips, wrong words fell from 8.4% to 4.5%.
+- In automatic mode Whisper names the language and Cohere writes the caption, so both are loaded. When the language is unsure, Whisper writes it.
+- Both take the audio itself and compute their own features.
+- Cohere takes no hint from the previous caption and gives no times, no-speech probability or language.
+
+### Whisper (`whisper-webgpu.ts`)
+
+- The rest of the extension talks to a small transcriber interface (load, transcribe, release), which Cohere shares.
+
+- `onnx-weights.ts` rewrites each model's graph at load time so that its large weights are read from the model file as external data. They no longer stay in WebAssembly memory, which never shrinks.
+- Whisper is asked for timestamps although they are not shown. Without them, some passes stop early or answer "Thank you." in the middle of clear speech, always on the same audio. On 225 slices of a clear audiobook this cut short sentences from 32 to 2.
+- `token-picker.ts` follows Whisper's own timestamp rules. Above all, a timestamp wins when all timestamps together are likelier than the best word; comparing single tokens let the last word of a phrase repeat.
+- As a second safeguard, a pass that suddenly loses most of the text already shown for the phrase is ignored. If it is the final pass, the live text stays and is marked uncertain (`losesWords`).
+- Three stock FP16 sessions: encoder, first decoder step, and cached decoder step. Encoder output and key/value caches stay in GPU buffers, and every GPU tensor is disposed after use.
+- At startup the extension requires a hardware WebGPU adapter with `shader-f16`, and fails with a clear message otherwise.
+- Language, task and special-token IDs, mel bins and layer counts come from the model's own config files. They differ between small and turbo.
+- Queue (`phrase-queue.ts`): one job runs at a time and at most one finished chunk waits. A newer finished chunk replaces the waiting one, which is reported as skipped.
+- Interim captions: about every 0.4 s the phrase so far is transcribed again from its start. This only uses spare time; a finished chunk cancels it. Only confident interim text is shown.
+- `auto` language: detect over the first few confident chunks, then lock. The popup shows the result and offers "re-detect".
+- Hallucination guards, all tunable: no-speech probability, average log-probability, repetition, words per second, and a list of known phantom phrases.
+- The previous chunk's tokens are used as context only when that chunk was confident. A tiny chunk such as "2." keeps the earlier context, because Whisper tends to copy it in place of the next sentence. Over five passes of an 8-minute audiobook, this and the timestamp rules cut word errors from 59 to 11. Joining several previous chunks was worse (35).
+
+### ONNX Runtime packaging
+
+Every GPU-capable build of onnxruntime-web 1.31.1 contains one `new Function` call, which the MV3 content security policy blocks. `tools/csp-safe-ort.ts` replaces it with an equivalent closure and fails the build if the pattern changes. The ORT version is pinned exactly.
+
+### Model cache (`model-cache.ts`)
+
+Downloads stream to OPFS, resume after interruption, are checked against SHA-256, and are renamed only when complete. `bun run e2e` restarts the browser and fails if the model is requested again. Removing the extension deletes the files.
+
+### Extension shell
+
+- Permissions: `tabCapture`, `offscreen`, `storage`, `unlimitedStorage`, `activeTab`, `scripting`; a `commands` shortcut. No host permissions for websites: pressing Start grants access to that tab only. The model host is listed only if its downloads require it.
+- Offscreen reason is `USER_MEDIA`. `AUDIO_PLAYBACK` closes the document after 30 s of silence.
+- The document stays alive between Stop and Start, so models are not recompiled.
+- The hot path is driven by audio events, never by timers or `requestAnimationFrame`.
+- The stream ID is requested first thing in the popup click or shortcut handler, because Chrome requires a fresh user gesture.
+- Service-worker state is kept in `chrome.storage.session`; Chrome stops idle workers after about 30 s.
+- Capture is stopped on every exit path, so the tab is never left muted.
+- The content script is injected with `chrome.scripting` on Start and again after a same-site page load. `activeTab` access ends when the tab moves to another site, so the popup then asks for Start again.
+- The content script is built as a classic script and the worklet as a separate file.
+
+### Overlay (`content.ts`)
+
+- A Shadow DOM caption bar placed over the largest visible video. With no video (podcasts, web radio) it sits at the bottom of the page. It can be dragged.
+- Fullscreen: the bar is a manual `popover`, which puts it in the browser's top layer. On every `fullscreenchange` it must be hidden and shown again, or the fullscreen element covers it. Tested in Chrome 159 over a fullscreen container, a bare `<video>` and a cross-origin iframe.
+- Built with `createElement` and `textContent` only. Some sites, YouTube included, enforce Trusted Types, and model output must never be parsed as HTML.
+- Readability settings: text size, text and background colour, background opacity, number of lines and position. Defaults are high-contrast.
+- Interim text appears as it is spoken. Words that changed since the last update are dimmed. The bar keeps a fixed width and left-aligned text, so words do not move while a line grows.
+- A scrollable history of recent captions, capped in length, for lines the viewer missed. It holds final captions only.
+- Someone who cannot hear the audio cannot tell when a caption is wrong, so the overlay says so: low-confidence text is marked by more than colour alone, skipped audio leaves a visible marker, and a notice appears when captions fall behind.
+- Site adapters are small and optional. YouTube's hides the native captions and keeps the bar above the player controls. Another site gets one only when the generic overlay is not good enough there.
+
+### Popup
+
+Start/Stop, language, model, download progress, inference latency, dropped-chunk count, and errors that name the fix.
+
+## 5. Phases
+
+| Phase | Scope | Done when |
+|---|---|---|
+| 0. Benchmark | `bench/` | Section 2 is filled in from real runs |
+| 1. MVP | Fullscreen overlay proof first, then capture and pass-through, Rust DSP/chunker/mel with unit tests, VAD worker, interim and final captions, generic overlay with readability settings, history and uncertain/skipped markers, YouTube adapter, popup, model cache, shortcut | YouTube, Twitch, a podcast page and an embedded player all show correct final captions, fullscreen included where there is a video. Audio never drops out, and the latency target is met or its miss is measured |
+| 2. Quality | Hallucination tuning on real DJ sets and concerts | Tuning is checked on a fixed set of music clips |
+| 3. Hardening | 2-hour soak test, service-worker restarts, tab close and navigation, extension reload, Chrome/Edge/Helium/Brave | Memory is flat over 2 hours and every exit path leaves the tab audible |
+| 4. Public version | Measure speed and choose default models on ordinary GPUs, including integrated ones, sound labels such as [music], testing with deaf and hard-of-hearing people | Those users confirm it helps them. Until then it is not described as an accessibility tool |
+
+## 6. Open risks
+
+- **Other GPUs.** Only an RTX 5080 has been measured. Turbo may be too slow or too large for ordinary laptops.
+- **Fullscreen and embedded players.** The top-layer approach works on test pages but has not been tried on real sites yet.
+- **Protected sites.** Tab capture does deliver audio from a Widevine-protected test stream in Chrome 159, so copy protection alone should not block Spotify's web player. Spotify itself still has to be checked with a logged-in account. Netflix and similar services are untested and not promised.
+- **Singing.** About a fifth of the sung words are still wrong or missing (20.5% on 24 Jam-ALT songs, 24 to 27% on fast and mixed-language songs), and heavily processed vocals are mostly missed. Melodic speech such as recitation has not been tested.
+- **Memory.** ORT holds each model file in memory while building the session, on top of the peaks in section 2.

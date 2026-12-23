@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Earsight: Real-Time Local Subtitles",
+  "short_name": "Earsight",
+  "description": "Live captions for any browser tab, transcribed on your own GPU.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "140",
+  "permissions": ["activeTab", "offscreen", "scripting", "storage", "tabCapture", "unlimitedStorage"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://music.youtube.com/*"],
+      "js": ["ahead-reader.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "Live captions" },
+  "commands": {
+    "toggle-captions": {
+      "suggested_key": { "default": "Alt+Shift+C" },
+      "description": "Start or stop captions in the current tab"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  }
+}

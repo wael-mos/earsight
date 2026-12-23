@@ -1,0 +1,23 @@
+{
+  "name": "earsight-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:dsp": "wasm-pack build ../rust-dsp --release --target web --out-dir pkg",
+    "build": "bun build.ts",
+    "check": "bun check --no-script",
+    "test": "bun test ./src",
+    "build:e2e": "bun --env-file=e2e.env build.ts",
+    "e2e": "bun run build:e2e && node e2e.ts",
+    "build:accuracy": "bun --env-file=accuracy.env build.ts",
+    "accuracy": "bun run build:accuracy && node accuracy.ts"
+  },
+  "dependencies": {
+    "onnxruntime-web": "1.31.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/chrome": "^0.3.10",
+    "@webgpu/types": "^0.1.74"
+  }
+}
