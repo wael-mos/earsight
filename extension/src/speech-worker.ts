@@ -120,6 +120,7 @@ class Listener {
       durationSeconds: chunk.duration_seconds,
       capped: chunk.capped,
       detectedAt,
+      ...(chunk.weak && { weak: true }),
       ...(withMusic && { withMusic }),
     };
     chunk.free();

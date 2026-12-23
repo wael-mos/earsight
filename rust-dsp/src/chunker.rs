@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::missed_voice::{LONGEST_WAIT_FRAMES, MissedVoice, SPEECH_PROBABILITY};
+use crate::missed_voice::{CAREFUL_WAIT_FRAMES, LONGEST_WAIT_FRAMES, MissedVoice, SPEECH_PROBABILITY};
 
 pub const FRAME_SAMPLES: usize = 512;
 
@@ -23,6 +23,8 @@ struct Frame {
     speech: bool,
     /// Only the second detector can be relied on here, because music covers the voice.
     covered: bool,
+    /// Speech under the careful rule, which waits longer before it trusts the second detector.
+    carefully_heard: bool,
 }
 
 #[derive(Default)]
@@ -34,9 +36,20 @@ struct Segment {
 }
 
 impl Segment {
+    fn speech_needed(&self) -> usize {
+        if self.continued { 1 } else { MIN_SPEECH_FRAMES }
+    }
+
     fn is_worth_transcribing(&self) -> bool {
-        let speech = self.frames.iter().filter(|frame| frame.speech).count();
-        speech >= if self.continued { 1 } else { MIN_SPEECH_FRAMES }
+        self.frames.iter().filter(|frame| frame.speech).count() >= self.speech_needed()
+    }
+
+    fn chunk(&self, capped: bool) -> Chunk {
+        let carefully_heard = self.frames.iter().filter(|frame| frame.carefully_heard).count();
+        Chunk {
+            weak: carefully_heard < self.speech_needed(),
+            ..Chunk::from_frames(&self.frames, capped)
+        }
     }
 }
 
@@ -49,6 +62,8 @@ pub struct Chunk {
     pub capped: bool,
     /// True when music covers the voice in at least half of the chunk.
     pub covered: bool,
+    /// True when only the shorter wait for the second detector made this a phrase.
+    pub weak: bool,
 }
 
 impl Chunk {
@@ -62,6 +77,7 @@ impl Chunk {
                 .collect(),
             capped,
             covered: 2 * frames.iter().filter(|frame| frame.covered).count() >= frames.len(),
+            weak: false,
         }
     }
 
@@ -72,12 +88,23 @@ impl Chunk {
 }
 
 /// Groups scored frames into speech chunks of at most eight seconds.
-#[derive(Default)]
 pub struct Chunker {
     /// The latest frames outside any segment.
     history: VecDeque<Frame>,
     segment: Option<Segment>,
     missed_voice: MissedVoice,
+    careful_voice: MissedVoice,
+}
+
+impl Default for Chunker {
+    fn default() -> Self {
+        Self {
+            history: VecDeque::new(),
+            segment: None,
+            missed_voice: MissedVoice::default(),
+            careful_voice: MissedVoice::waiting(CAREFUL_WAIT_FRAMES),
+        }
+    }
 }
 
 impl Chunker {
@@ -92,16 +119,23 @@ impl Chunker {
         let step = self
             .missed_voice
             .push(speech_probability, voice_probability);
-        let probability = if step.trusted {
-            speech_probability.max(voice_probability)
-        } else {
-            speech_probability
+        let careful = self
+            .careful_voice
+            .push(speech_probability, voice_probability);
+        let heard_with = |trusted: bool| {
+            if trusted {
+                speech_probability.max(voice_probability)
+            } else {
+                speech_probability
+            }
         };
+        let probability = heard_with(step.trusted);
         let frame = Frame {
             energy: samples.iter().map(|s| s * s).sum(),
             voice_probability,
             speech: probability > SPEECH_PROBABILITY,
             covered: step.trusted,
+            carefully_heard: heard_with(careful.trusted) > SPEECH_PROBABILITY,
             samples,
             start,
         };
@@ -127,6 +161,7 @@ impl Chunker {
 
         segment.frames.push(frame);
         cover(&mut segment.frames, step.found);
+        cover_carefully(&mut segment.frames, careful.found);
         if probability < END_PROBABILITY {
             segment.trailing_silence += 1;
         } else {
@@ -147,7 +182,7 @@ impl Chunker {
         self.segment
             .take()
             .filter(Segment::is_worth_transcribing)
-            .map(|segment| Chunk::from_frames(&segment.frames, false))
+            .map(|segment| segment.chunk(false))
     }
 
     /// A copy of the phrase being spoken, once enough of it has been heard.
@@ -155,7 +190,7 @@ impl Chunker {
         self.segment
             .as_ref()
             .filter(|segment| segment.is_worth_transcribing())
-            .map(|segment| Chunk::from_frames(&segment.frames, false))
+            .map(|segment| segment.chunk(false))
     }
 }
 
@@ -164,6 +199,13 @@ fn cover(frames: &mut [Frame], found: Option<usize>) {
     for frame in frames.iter_mut().rev().take(found.unwrap_or(0)) {
         frame.covered = true;
         frame.speech |= frame.voice_probability > SPEECH_PROBABILITY;
+    }
+}
+
+/// What `cover` does for the careful rule.
+fn cover_carefully(frames: &mut [Frame], found: Option<usize>) {
+    for frame in frames.iter_mut().rev().take(found.unwrap_or(0)) {
+        frame.carefully_heard |= frame.voice_probability > SPEECH_PROBABILITY;
     }
 }
 
@@ -182,9 +224,11 @@ fn cut_at_quietest_pause(segment: &mut Segment) -> Chunk {
     let rest = segment
         .frames
         .split_off(search_start + quietest + PAUSE_FRAMES / 2 + 1);
-    segment.trailing_silence = segment.trailing_silence.min(rest.len());
+    let chunk = segment.chunk(true);
+    segment.frames = rest;
+    segment.trailing_silence = segment.trailing_silence.min(segment.frames.len());
     segment.continued = true;
-    Chunk::from_frames(&std::mem::replace(&mut segment.frames, rest), true)
+    chunk
 }
 
 #[cfg(test)]
@@ -267,6 +311,7 @@ mod tests {
             panic!("expected one chunk")
         };
         assert!(chunk.covered);
+        assert!(!chunk.weak);
         assert_eq!(
             chunk.start,
             (101 - PRE_ROLL_FRAMES as u64) * FRAME_SAMPLES as u64
@@ -275,12 +320,34 @@ mod tests {
     }
 
     #[test]
+    fn singing_only_the_shorter_wait_finds_is_weak() {
+        let mut feed = Feed::new();
+        feed.frames(100, 0.0, 0.0);
+        feed.sung_frames(CAREFUL_WAIT_FRAMES - 10, 0.1, 0.95, 0.5);
+        feed.sung_frames(HANGOVER_FRAMES, 0.1, 0.1, 0.0);
+
+        let [chunk] = &feed.chunks[..] else {
+            panic!("expected one chunk")
+        };
+        assert!(chunk.covered);
+        assert!(chunk.weak);
+    }
+
+    #[test]
+    fn speech_is_never_weak() {
+        let mut feed = Feed::new();
+        feed.frames(30, 0.9, 0.5);
+        feed.frames(HANGOVER_FRAMES, 0.1, 0.0);
+        assert!(!feed.chunks[0].weak);
+    }
+
+    #[test]
     fn short_misses_leave_speech_as_it_was() {
         let phrases = |voice: f32| {
             let mut feed = Feed::new();
             for _ in 0..5 {
                 feed.sung_frames(40, 0.9, voice, 0.5);
-                feed.sung_frames(50, 0.1, voice, 0.0);
+                feed.sung_frames(LONGEST_WAIT_FRAMES / 2, 0.1, voice, 0.0);
             }
             feed.chunks
         };

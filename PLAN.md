@@ -126,7 +126,8 @@ Offscreen documents only get `chrome.runtime`, so captions go through the servic
 ### Singing (`missed_voice.rs`, `music-remover.ts`)
 
 - Music hides singing from Silero: it heard 30% of the singing in 24 songs, 6% in English. FireRedVAD's live detector (2 MB, Apache 2.0, `tools/export-missed-voice.py`) hears about 90%, but also hears voices in the pauses of noisy speech. Counting it always made speech captions worse.
-- So Silero keeps deciding. FireRedVAD only counts after it has been surer than 0.8 for 2 s while Silero heard nothing, and then for 10 s. Nothing has to tell singing from speaking, which went wrong on speech with music.
+- So Silero keeps deciding. FireRedVAD only counts after it has been surer than 0.8 for 1 s while Silero heard nothing, and then for 10 s. Nothing has to tell singing from speaking, which went wrong on speech with music.
+- The wait was 2 s until 2026-12-23. 1 s finds short processed vocals, such as vocal chops, but some of what only it finds are samples or spoken bits. Such a phrase (`weak`: the 2 s rule would have heard fewer than 8 frames of it) is shown only when its caption is confident, and gets no live preview. Measured in a test build, wrong words before and after: 21 fast songs 27.5% to 26.2%, 3 songs built on vocal chops 58.6% to 50.2%, 24 Jam-ALT songs 20.5% to 19.8%, speech 5.8% to 5.7% (81 clips) and 7.6% to 7.5% (144 clips).
 - The chunker keeps the frames of that wait, so the first line is not cut off.
 - Phrases found this way are freed from the music before captioning. `separation-worker.ts` runs `musetric/mel-band-roformer-duality-kara2-student-onnx` (Apache 2.0) on WebGPU, once per phrase, on the 11 s that end with it.
 - That model (242 MB) is downloaded and loaded when the first such phrase appears. Until then, and whenever it fails, phrases are captioned with the music. Someone who only watches speech never loads it.

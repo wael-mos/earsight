@@ -3,7 +3,9 @@ pub const SPEECH_PROBABILITY: f32 = 0.50;
 const SURE_PROBABILITY: f32 = 0.80;
 
 // Durations in 32 ms frames.
-const WAIT_FRAMES: usize = 63;
+const WAIT_FRAMES: usize = 31;
+/// The wait used until 2026-12-23. What only the shorter wait finds is often a sample or chop, so it is shown only when its caption is sure.
+pub const CAREFUL_WAIT_FRAMES: usize = 63;
 const DIP_FRAMES: usize = 9;
 const TRUST_FRAMES: usize = 312;
 /// The most frames that `Step::found` can reach back.
@@ -25,13 +27,27 @@ struct Miss {
 
 /// Decides when Silero is missing a voice, which happens when music covers the singing.
 /// In speech the second detector also hears voices in pauses and noise, but never for this long.
-#[derive(Default)]
 pub struct MissedVoice {
+    wait_frames: usize,
     miss: Option<Miss>,
     trust_left: usize,
 }
 
+impl Default for MissedVoice {
+    fn default() -> Self {
+        Self::waiting(WAIT_FRAMES)
+    }
+}
+
 impl MissedVoice {
+    pub fn waiting(wait_frames: usize) -> Self {
+        Self {
+            wait_frames,
+            miss: None,
+            trust_left: 0,
+        }
+    }
+
     pub fn push(&mut self, speech_probability: f32, voice_probability: f32) -> Step {
         let heard = speech_probability > SPEECH_PROBABILITY;
         let missed = !heard && voice_probability > SURE_PROBABILITY;
@@ -48,7 +64,7 @@ impl MissedVoice {
         }
 
         let missed_frames = self.miss.as_ref().map_or(0, |miss| miss.frames);
-        let sure = missed && missed_frames >= WAIT_FRAMES;
+        let sure = missed && missed_frames >= self.wait_frames;
         let step = Step {
             trusted: sure || self.trust_left > 0,
             found: (sure && self.trust_left == 0).then_some(missed_frames),
@@ -89,9 +105,10 @@ mod tests {
     #[test]
     fn a_long_miss_is_found_from_its_start_and_trusted_for_a_while() {
         let mut rule = MissedVoice::default();
-        push(&mut rule, 30, 0.1, 0.95);
+        let before_dip = WAIT_FRAMES / 2;
+        push(&mut rule, before_dip, 0.1, 0.95);
         push(&mut rule, DIP_FRAMES, 0.1, 0.2);
-        let steps = push(&mut rule, WAIT_FRAMES - 30 - DIP_FRAMES, 0.1, 0.95);
+        let steps = push(&mut rule, WAIT_FRAMES - before_dip - DIP_FRAMES, 0.1, 0.95);
         let (last, earlier) = steps.split_last().unwrap();
         assert!(earlier.iter().all(|&step| step == Step::default()));
         assert_eq!(

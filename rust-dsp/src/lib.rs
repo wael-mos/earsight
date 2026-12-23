@@ -47,6 +47,12 @@ impl SpeechChunk {
         self.chunk.capped
     }
 
+    /// Only the shorter wait for the second detector made this a phrase, so its caption is shown only when sure.
+    #[wasm_bindgen(getter)]
+    pub fn weak(&self) -> bool {
+        self.chunk.weak
+    }
+
     /// The audio itself, 16 kHz mono.
     pub fn samples(&self) -> Vec<f32> {
         self.chunk.samples.clone()

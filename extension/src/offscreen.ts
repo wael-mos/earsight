@@ -83,10 +83,13 @@ class Session {
   private readonly cancelled = new AbortController();
   private readonly queue = new PhraseQueue<Phrase>(
     (phrase) => withModels(() => this.caption(phrase)).catch((error: unknown) => this.fail(error)),
+    // A weak phrase may come to nothing, and live words must not vanish, so it gets no live preview.
     ({ segment }, signal) =>
-      withModels(() => this.preview(segment, signal)).catch((error: unknown) => {
-        if (!signal.aborted) this.fail(error);
-      }),
+      segment.weak
+        ? Promise.resolve()
+        : withModels(() => this.preview(segment, signal)).catch((error: unknown) => {
+            if (!signal.aborted) this.fail(error);
+          }),
     ({ segment }) => {
       this.previewText = '';
       this.previewSpeaker = undefined;

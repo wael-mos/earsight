@@ -103,6 +103,8 @@ export interface SpeechSegment {
   startSeconds: number;
   durationSeconds: number;
   capped: boolean;
+  /** Found only by the shorter wait for the second voice detector. Often a sample or chop, so shown only when its caption is sure. */
+  weak?: true;
   /** The last 11 s of sound, ending with this phrase. Only set when music covers the voice and must be removed. */
   withMusic?: Float32Array;
   /** When the last of this audio had been heard and scored, in epoch milliseconds. */

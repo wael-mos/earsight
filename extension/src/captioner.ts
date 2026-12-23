@@ -65,7 +65,8 @@ export class Captioner {
       this.previousTokens = [];
       result = await this.transcribe(segment, guess);
     }
-    return { segment, result, verdict: judge(result, segment.durationSeconds, result.doubtBelow), retried };
+    const verdict = judge(result, segment.durationSeconds, result.doubtBelow);
+    return { segment, result, verdict: heard.weak && verdict !== 'confident' ? 'rejected' : verdict, retried };
   }
 
   /** What `transcribe` needs for a phrase that is still being spoken, from which nothing is learned. */
