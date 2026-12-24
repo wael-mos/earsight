@@ -28,10 +28,13 @@ export class AheadFeeder {
   private current: { stream: Stream; video: HTMLMediaElement } | undefined;
   private feeding = false;
   private endSent = false;
+  private readonly files = new Set<string>();
 
   constructor(
     private readonly send: (command: AheadCommand) => void,
     private readonly show: (event: Upcoming['event'], seconds: number) => void,
+    /** Reads a plain sound file from its address and hands over its sound as the page would. */
+    private readonly readFile: (url: string, deliver: (message: ReaderMessage) => void) => void,
   ) {
     window.addEventListener('message', ({ source, data }: MessageEvent<unknown>) => {
       if (source === window && isReaderMessage(data)) this.onSound(data);
@@ -83,6 +86,13 @@ export class AheadFeeder {
   }
 
   private onSound(message: ReaderMessage): void {
+    if (message.earsight === 'file') {
+      if (!this.files.has(message.stream)) {
+        this.files.add(message.stream);
+        this.readFile(message.stream, (sound) => this.onSound(sound));
+      }
+      return;
+    }
     let stream = this.streams.get(message.stream);
     if (!stream) {
       stream = { plan: new AheadPlan(), ended: false, cues: [] };

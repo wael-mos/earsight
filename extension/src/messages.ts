@@ -32,6 +32,12 @@ export type AheadCommand =
   /** The sound being played could not be read ahead. */
   | { target: 'engine'; type: 'ahead-pause' };
 
+/** Over the `ahead-file` port, after the page asked for a plain sound file by its address. */
+export type FileSound =
+  | { piece: { init: string; bytes: string; startSeconds: number; endSeconds: number } }
+  | { end: true }
+  | { error: string };
+
 export type BackgroundCommand =
   | { target: 'background'; type: 'start'; tabId: number }
   | { target: 'background'; type: 'redetect' }

@@ -19,7 +19,11 @@ function parserFor(type: string): Parser | undefined {
   return undefined;
 }
 
-export type ReaderMessage = { earsight: 'sound'; stream: string; piece: SoundPiece } | { earsight: 'end'; stream: string };
+export type ReaderMessage =
+  | { earsight: 'sound'; stream: string; piece: SoundPiece }
+  | { earsight: 'end'; stream: string }
+  /** A plain file the player plays, which the extension reads itself, from the same address. */
+  | { earsight: 'file'; stream: string };
 
 const urls = new WeakMap<MediaSource, string>();
 const sounds = new WeakMap<SourceBuffer, { stream: string; parser: Parser }>();
@@ -56,6 +60,15 @@ function note(buffer: SourceBuffer, action: (sound: { stream: string; parser: Pa
 }
 
 const streamUrls = new Set<string>();
+const fileUrls = new Set<string>();
+
+/** Bandcamp and Audiomack play plain files, which are read from the same address by the extension. */
+function noteFile(media: HTMLMediaElement): void {
+  const url = media.currentSrc || media.src;
+  if (!/^https?:/.test(url) || fileUrls.has(url)) return;
+  fileUrls.add(url);
+  tell({ earsight: 'file', stream: url });
+}
 
 const { createObjectURL } = URL;
 URL.createObjectURL = (object) => {
@@ -74,7 +87,7 @@ let holder: HTMLElement | undefined;
  * it. It is kept in a hidden holder instead, which changes nothing that is seen or heard.
  */
 function keepOnPage(media: HTMLMediaElement): void {
-  if (media.isConnected || !streamUrls.has(media.src)) return;
+  if (media.isConnected || !(streamUrls.has(media.src) || fileUrls.has(media.currentSrc || media.src))) return;
   if (!holder?.isConnected) {
     holder = document.createElement('earsight-media');
     holder.hidden = true;
@@ -85,6 +98,7 @@ function keepOnPage(media: HTMLMediaElement): void {
 
 function follow(media: HTMLMediaElement): void {
   try {
+    noteFile(media);
     keepOnPage(media);
   } catch (error) {
     console.warn('Earsight cannot follow this player.', error);

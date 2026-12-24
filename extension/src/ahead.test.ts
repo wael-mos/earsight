@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { AheadPlan } from './ahead-plan.ts';
 import { aheadScripts, siteToAsk } from './ahead-sites.ts';
-import { Mp3Sound } from './mp3-sound.ts';
+import { Mp3FileSound, Mp3Sound } from './mp3-sound.ts';
+import { Mp4FileSound } from './mp4-file-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
@@ -126,11 +127,59 @@ describe('Mp3Sound', () => {
     expect([...piece!.bytes]).toEqual([...frame(1), ...half(2)]);
   });
 
+  test('times run on through a whole file', () => {
+    const file = new Mp3FileSound();
+    file.push(Uint8Array.from(frame(1)));
+    const [second] = file.push(Uint8Array.from([...frame(2), ...frame(3)]));
+    expect(second!.startSeconds).toBeCloseTo(FULL);
+    expect(second!.endSeconds).toBeCloseTo(3 * FULL);
+  });
+
   test('carries on after an unfinished frame was aborted', () => {
     const mp3 = new Mp3Sound();
     expect(mp3.push(Uint8Array.from(frame(1).slice(0, 100)))).toEqual([]);
     mp3.abort();
     expect([...mp3.push(Uint8Array.from(frame(2)))[0]!.bytes]).toEqual(frame(2));
+  });
+});
+
+describe('Mp4FileSound', () => {
+  // AAC-LC at 44.1 kHz in stereo; three frames of 1 s, two in the first chunk and one in the second.
+  const specific = [0x05, 2, 0x12, 0x10];
+  const decoderConfig = [0x04, 13 + specific.length, 0x40, 0x15, ...Array<number>(11).fill(0), ...specific];
+  const esds = full('esds', 0, 0, 0x03, 3 + decoderConfig.length, 0, 1, 0, ...decoderConfig);
+  const mp4a = box('mp4a', ...Array<number>(28).fill(0), ...esds);
+  const sizes = [2, 3, 4];
+  const header = (offset: number) => {
+    const stbl = box(
+      'stbl',
+      ...full('stsd', 0, 0, ...u32(1), ...mp4a),
+      ...full('stts', 0, 0, ...u32(1), ...u32(3), ...u32(1000)),
+      ...full('stsc', 0, 0, ...u32(1), ...u32(1), ...u32(2), ...u32(1)),
+      ...full('stsz', 0, 0, ...u32(0), ...u32(3), ...sizes.flatMap(u32)),
+      ...full('stco', 0, 0, ...u32(2), ...u32(offset), ...u32(offset + 5)),
+    );
+    const hdlr = full('hdlr', 0, 0, ...u32(0), ...[...'soun'].map((c) => c.charCodeAt(0)), ...Array<number>(13).fill(0));
+    const mdhd = full('mdhd', 0, 0, ...u32(0), ...u32(0), ...u32(1000), ...u32(0));
+    return [...FTYP, ...box('moov', ...box('trak', ...box('mdia', ...mdhd, ...hdlr, ...box('minf', ...stbl))))];
+  };
+  const start = header(0).length + 8;
+  const data = [1, 1, 2, 2, 2, 3, 3, 3, 3];
+  const file = [...header(start), ...box('mdat', ...data)];
+  const adts = (size: number) => [0xff, 0xf1, 0x50, 0x80, ((size + 7) >> 3) & 0xff, (((size + 7) & 7) << 5) | 0x1f, 0xfc];
+
+  test('turns the frames of a file into ADTS, with their times, however the file arrives', () => {
+    for (const size of [1, 5, file.length]) {
+      const mp4 = new Mp4FileSound();
+      const pieces: SoundPiece[] = [];
+      for (let at = 0; at < file.length; at += size) pieces.push(...mp4.push(Uint8Array.from(file.slice(at, at + size))));
+      expect(pieces.map(({ startSeconds, endSeconds }) => [startSeconds, endSeconds])).toEqual([[0, 3]]);
+      expect([...pieces[0]!.bytes]).toEqual([...adts(2), 1, 1, ...adts(3), 2, 2, 2, ...adts(4), 3, 3, 3, 3]);
+    }
+  });
+
+  test('refuses a file whose sound comes before its header', () => {
+    expect(() => new Mp4FileSound().push(Uint8Array.from([...FTYP, ...box('mdat', ...data)]))).toThrow();
   });
 });
 

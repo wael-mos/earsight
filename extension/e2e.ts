@@ -98,6 +98,12 @@ source.addEventListener('sourceopen', async () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
+// A plain MP3 file in an audio element that is not on the page, as Bandcamp and Audiomack play their songs.
+const AHEAD_FILE_PAGE = `<!doctype html><title>ahead file</title><script>
+const clip = (globalThis.clip = new Audio());
+clip.src = '/clip.mp3';
+</script>`;
+
 // The MP4 player in a frame that appears after captions started, as Freefy shows its YouTube player.
 const AHEAD_FRAME_PAGE = `<!doctype html><title>ahead frame</title><body><script>
 globalThis.addPlayer = () => new Promise((resolve) => {
@@ -128,6 +134,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/clip.mp3': ['audio/mpeg', clipMp3],
   '/ahead-mp3': ['text/html', AHEAD_MP3_PAGE],
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
+  '/ahead-file': ['text/html', AHEAD_FILE_PAGE],
 };
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
@@ -318,6 +325,7 @@ try {
   await checkAhead('/ahead-mp4');
   await checkAhead('/ahead-mp3');
   await checkAhead('/ahead-frame', { inFrame: true });
+  await checkAhead('/ahead-file');
 } finally {
   await browser.quit();
   await browser.deleteProfile();

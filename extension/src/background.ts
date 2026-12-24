@@ -5,10 +5,16 @@ import {
   type BackgroundCommand,
   type EngineCommand,
   type EngineEvent,
+  type FileSound,
   type Message,
   type Reply,
 } from './messages.ts';
+import { Mp3FileSound } from './mp3-sound.ts';
+import { Mp4FileSound } from './mp4-file-sound.ts';
 import { loadSettings } from './settings.ts';
+
+/** About an hour of MP3 at 128 kbit/s. What comes later in a longer file is captioned live. */
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 let tasks: Promise<unknown> = Promise.resolve();
 /** Runs state changes one after another, so that none overwrites another. */
@@ -106,6 +112,43 @@ chrome.runtime.onMessage.addListener((message: Message, sender, reply: (reply: R
     (error: unknown) => reply({ ok: false, message: describeError(error) }),
   );
   return true;
+});
+
+/**
+ * Reads a plain sound file that a page plays, from its start, as the player downloads it too. Only the extension may
+ * read it: the file usually comes from another site, as Bandcamp's do.
+ */
+async function readFile(url: string, port: chrome.runtime.Port, signal: AbortSignal): Promise<void> {
+  const response = await fetch(url, { signal });
+  if (!response.ok || !response.body) throw new Error(`The sound file answered ${response.status}.`);
+  const type = response.headers.get('content-type') ?? '';
+  const path = new URL(response.url).pathname;
+  const sound = /mpeg|mp3/.test(type) || /\.mp3$/i.test(path) ? new Mp3FileSound()
+    : /mp4|m4a|aac/.test(type) || /\.(m4a|mp4)$/i.test(path) ? new Mp4FileSound()
+    : undefined;
+  if (!sound) throw new Error(`Sound files of type ${type || 'unknown'} cannot be read ahead.`);
+  const reader = response.body.getReader();
+  let read = 0;
+  for (let part = await reader.read(); !part.done && read <= MAX_FILE_BYTES; part = await reader.read()) {
+    const chunk = part.value;
+    read += chunk.length;
+    for (const { init, bytes, startSeconds, endSeconds } of sound.push(chunk)) {
+      port.postMessage({ piece: { init: init.toBase64(), bytes: bytes.toBase64(), startSeconds, endSeconds } } satisfies FileSound);
+    }
+  }
+  await reader.cancel();
+  port.postMessage({ end: true } satisfies FileSound);
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'ahead-file') return;
+  const reading = new AbortController();
+  port.onDisconnect.addListener(() => reading.abort());
+  port.onMessage.addListener(({ url }: { url: string }) => {
+    readFile(url, port, reading.signal).catch((error: unknown) => {
+      if (!reading.signal.aborted) port.postMessage({ error: describeError(error) } satisfies FileSound);
+    });
+  });
 });
 
 /** Reads the sound ahead on every site the user allowed, from its next page on. */

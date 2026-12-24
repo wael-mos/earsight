@@ -1,5 +1,6 @@
 import { AheadFeeder } from './ahead-feeder.ts';
-import type { BackgroundCommand, EngineCommand, EngineEvent, Message } from './messages.ts';
+import type { ReaderMessage } from './ahead-reader.ts';
+import type { BackgroundCommand, EngineCommand, EngineEvent, FileSound, Message } from './messages.ts';
 import { Overlay } from './overlay.ts';
 import { loadSettings, onSettingsChanged } from './settings.ts';
 import { adapterFor } from './site-adapters.ts';
@@ -27,8 +28,24 @@ async function close(): Promise<void> {
 const isFrame = window !== window.top;
 
 let feeder: AheadFeeder | undefined;
+/** The file usually comes from another site, which only the extension may read. */
+function readFile(url: string, deliver: (message: ReaderMessage) => void): void {
+  const port = chrome.runtime.connect({ name: 'ahead-file' });
+  port.onMessage.addListener((message: FileSound) => {
+    if ('piece' in message) {
+      const { init, bytes, startSeconds, endSeconds } = message.piece;
+      const piece = { init: Uint8Array.fromBase64(init), bytes: Uint8Array.fromBase64(bytes), startSeconds, endSeconds };
+      return deliver({ earsight: 'sound', stream: url, piece });
+    }
+    port.disconnect();
+    if ('end' in message) deliver({ earsight: 'end', stream: url });
+    else console.warn('Earsight cannot read this sound file ahead.', message.error);
+  });
+  port.postMessage({ url });
+}
+
 function listen(): void {
-  feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds));
+  feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds), readFile);
   feeder.start();
 }
 /** The page that is captioned may be closing, or the extension may have been updated. */

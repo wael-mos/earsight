@@ -1,6 +1,6 @@
 import type { SoundPiece } from './webm-sound.ts';
 
-interface Box {
+export interface Box {
   type: string;
   dataAt: number;
   end: number;
@@ -16,13 +16,13 @@ const TRUN_SIZE = 0x200;
 const TRUN_FLAGS = 0x400;
 const TRUN_COMPOSITION = 0x800;
 
-const u32 = (bytes: Uint8Array, at: number) =>
+export const u32 = (bytes: Uint8Array, at: number) =>
   ((bytes[at]! << 24) | (bytes[at + 1]! << 16) | (bytes[at + 2]! << 8) | bytes[at + 3]!) >>> 0;
-const u64 = (bytes: Uint8Array, at: number) => u32(bytes, at) * 2 ** 32 + u32(bytes, at + 4);
+export const u64 = (bytes: Uint8Array, at: number) => u32(bytes, at) * 2 ** 32 + u32(bytes, at + 4);
 const flagsOf = (bytes: Uint8Array, box: Box) => u32(bytes, box.dataAt) & 0xffffff;
 
 /** Undefined when the bytes end before the box header does. */
-function boxAt(bytes: Uint8Array, at: number): Box | undefined {
+export function boxAt(bytes: Uint8Array, at: number): Box | undefined {
   if (at + 8 > bytes.length) return undefined;
   const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
   let size = u32(bytes, at);
@@ -37,17 +37,17 @@ function boxAt(bytes: Uint8Array, at: number): Box | undefined {
   return { type, dataAt: at + header, end: at + size };
 }
 
-function* children(bytes: Uint8Array, at: number, end: number): Generator<Box> {
+export function* children(bytes: Uint8Array, at: number, end: number): Generator<Box> {
   for (let box = boxAt(bytes, at); box && box.end <= end; box = boxAt(bytes, box.end)) yield box;
 }
 
-function find(bytes: Uint8Array, within: Box, ...path: string[]): Box | undefined {
+export function find(bytes: Uint8Array, within: Box, ...path: string[]): Box | undefined {
   let box: Box | undefined = within;
   for (const type of path) box = box && [...children(bytes, box.dataAt, box.end)].find((child) => child.type === type);
   return box;
 }
 
-function join(parts: Uint8Array[]): Uint8Array {
+export function join(parts: Uint8Array[]): Uint8Array {
   const joined = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
   let at = 0;
   for (const part of parts) {

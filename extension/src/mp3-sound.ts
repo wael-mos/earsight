@@ -90,3 +90,17 @@ export class Mp3Sound {
     this.pending = new Uint8Array();
   }
 }
+
+/** A whole MP3 file read from its start, so that times run on from one part to the next. */
+export class Mp3FileSound {
+  private readonly frames = new Mp3Sound();
+  private seconds = 0;
+
+  push(bytes: Uint8Array): SoundPiece[] {
+    return this.frames.push(bytes).map((piece) => {
+      const startSeconds = this.seconds;
+      this.seconds += piece.endSeconds;
+      return { ...piece, startSeconds, endSeconds: this.seconds };
+    });
+  }
+}

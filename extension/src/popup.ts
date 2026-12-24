@@ -19,6 +19,7 @@ const textColor = find<HTMLInputElement>('textColor');
 const backgroundColor = find<HTMLInputElement>('backgroundColor');
 const lines = find<HTMLSelectElement>('lines');
 const markSpeakers = find<HTMLInputElement>('markSpeakers');
+const everySite = find<HTMLInputElement>('everySite');
 
 const names = new Intl.DisplayNames(undefined, { type: 'language' });
 const gigabytes = (name: ModelName) => downloadBytes(modelsFor(name, undefined)) / 1e9;
@@ -130,6 +131,15 @@ toggle.onclick = async () => {
     toggle.disabled = false;
   }
 };
+/** Sound files often come from other sites, such as Bandcamp's, which no question about one site could foresee. */
+const EVERY_SITE = ['https://*/*', 'http://*/*'];
+everySite.checked = await chrome.permissions.contains({ origins: EVERY_SITE });
+everySite.onchange = async () => {
+  const permissions = { origins: EVERY_SITE };
+  await (everySite.checked ? chrome.permissions.request(permissions) : chrome.permissions.remove(permissions)).catch(showProblem);
+  everySite.checked = await chrome.permissions.contains(permissions);
+};
+
 find('redetect').onclick = () => {
   detected.hidden = true;
   tell({ target: 'background', type: 'redetect' }).catch(showProblem);
