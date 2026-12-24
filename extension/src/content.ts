@@ -23,7 +23,14 @@ async function close(): Promise<void> {
   (await closing)?.remove();
 }
 
+/** A frame shows only the captions read ahead for its own player. The page around it shows everything else. */
+const isFrame = window !== window.top;
+
 let feeder: AheadFeeder | undefined;
+function listen(): void {
+  feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds));
+  feeder.start();
+}
 /** The page that is captioned may be closing, or the extension may have been updated. */
 const tellEngine = (command: EngineCommand) => void chrome.runtime.sendMessage(command).catch(() => undefined);
 
@@ -41,6 +48,7 @@ async function show(event: EngineEvent): Promise<void> {
     else await close();
     return;
   }
+  if (isFrame) return event.type === 'listening' ? listen() : undefined;
   const view = await open();
   problemShown = event.type === 'error';
   switch (event.type) {
@@ -51,8 +59,7 @@ async function show(event: EngineEvent): Promise<void> {
     case 'loading':
       return view.setStatus('Preparing captions…');
     case 'listening':
-      feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds));
-      feeder.start();
+      listen();
       return view.setStatus(undefined);
     case 'preview':
       return view.showPreview(event.preview);

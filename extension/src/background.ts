@@ -1,4 +1,4 @@
-import { AHEAD_SCRIPT_ID, aheadScript, coveredSites } from './ahead-sites.ts';
+import { AHEAD_SCRIPT_IDS, aheadScripts, coveredSites } from './ahead-sites.ts';
 import { loadState, nextState, saveState, STOPPED } from './engine-state.ts';
 import {
   describeError,
@@ -41,8 +41,18 @@ async function showOverlay(tabId: number): Promise<boolean> {
     target: { tabId },
     func: () => globalThis.captionsInjected === true,
   });
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+  // Players are often in frames. Frames the extension may not enter are left out.
+  await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] });
   return page?.result !== true;
+}
+
+/** A frame that loaded after captions started, such as a player that appeared on the page, gets them too. */
+async function joinFrame({ tab, frameId }: chrome.runtime.MessageSender): Promise<void> {
+  const state = await loadState();
+  if (tab?.id === undefined || frameId === undefined || state.tabId !== tab.id || state.phase === 'stopped') return;
+  await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [frameId] }, files: ['content.js'] });
+  if (state.phase !== 'listening') return;
+  await chrome.tabs.sendMessage(tab.id, { target: 'overlay', event: { target: 'ui', type: 'listening' } }, { frameId });
 }
 
 async function start(tabId: number): Promise<void> {
@@ -81,12 +91,16 @@ async function relay(event: EngineEvent): Promise<void> {
   await chrome.tabs.sendMessage(state.tabId, { target: 'overlay', event }).catch(() => undefined);
 }
 
-chrome.runtime.onMessage.addListener((message: Message, _sender, reply: (reply: Reply) => void) => {
+chrome.runtime.onMessage.addListener((message: Message, sender, reply: (reply: Reply) => void) => {
   if (message.target === 'ui') {
     void inOrder(() => relay(message));
     return false;
   }
   if (message.target !== 'background') return false;
+  if (message.type === 'frame') {
+    void inOrder(() => joinFrame(sender)).catch((error: unknown) => console.error('Captions could not join a frame', error));
+    return false;
+  }
   run(message).then(
     () => reply({ ok: true }),
     (error: unknown) => reply({ ok: false, message: describeError(error) }),
@@ -97,15 +111,10 @@ chrome.runtime.onMessage.addListener((message: Message, _sender, reply: (reply: 
 /** Reads the sound ahead on every site the user allowed, from its next page on. */
 async function readAheadOnAllowedSites(): Promise<void> {
   const { origins = [] } = await chrome.permissions.getAll();
-  const script = aheadScript(origins, coveredSites());
-  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [AHEAD_SCRIPT_ID] });
-  if (!script) {
-    if (registered.length > 0) await chrome.scripting.unregisterContentScripts({ ids: [AHEAD_SCRIPT_ID] });
-  } else if (registered.length > 0) {
-    await chrome.scripting.updateContentScripts([script]);
-  } else {
-    await chrome.scripting.registerContentScripts([script]);
-  }
+  const scripts = aheadScripts(origins, coveredSites());
+  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: AHEAD_SCRIPT_IDS });
+  if (registered.length > 0) await chrome.scripting.unregisterContentScripts({ ids: registered.map(({ id }) => id) });
+  if (scripts.length > 0) await chrome.scripting.registerContentScripts(scripts);
 }
 
 const syncAheadSites = () =>

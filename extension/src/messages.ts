@@ -35,7 +35,9 @@ export type AheadCommand =
 export type BackgroundCommand =
   | { target: 'background'; type: 'start'; tabId: number }
   | { target: 'background'; type: 'redetect' }
-  | { target: 'background'; type: 'stop' };
+  | { target: 'background'; type: 'stop' }
+  /** From a frame that has just loaded, which may hold a player. */
+  | { target: 'background'; type: 'frame' };
 
 /** A stretch of a caption said by one person. */
 export interface CaptionPart {

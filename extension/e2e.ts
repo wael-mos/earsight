@@ -98,6 +98,16 @@ source.addEventListener('sourceopen', async () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
+// The MP4 player in a frame that appears after captions started, as Freefy shows its YouTube player.
+const AHEAD_FRAME_PAGE = `<!doctype html><title>ahead frame</title><body><script>
+globalThis.addPlayer = () => new Promise((resolve) => {
+  const frame = document.createElement('iframe');
+  frame.src = '/ahead-mp4';
+  frame.onload = () => resolve((globalThis.clip = frame.contentWindow.clip) !== undefined);
+  document.body.append(frame);
+});
+</script></body>`;
+
 interface EngineEvent {
   type: string;
   at: number;
@@ -117,6 +127,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/ahead-mp4': ['text/html', AHEAD_MP4_PAGE],
   '/clip.mp3': ['audio/mpeg', clipMp3],
   '/ahead-mp3': ['text/html', AHEAD_MP3_PAGE],
+  '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
 };
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
@@ -204,15 +215,17 @@ async function startCaptions(path = '/') {
 }
 
 /** Sound that is already downloaded has to be captioned before it is heard, and shown when the video gets there. */
-async function checkAhead(path: string) {
+async function checkAhead(path: string, { inFrame = false } = {}) {
   const { page, popup } = await startCaptions(path);
+  if (inFrame && !(await page<boolean>('addPlayer()'))) throw new Error('the player frame did not load');
+  const overlayText = inFrame ? OVERLAY_TEXT.replace('document.', `document.querySelector('iframe').contentDocument.`) : OVERLAY_TEXT;
   const read = () => popup<EngineEvent[]>('events');
   const upcoming = async () => (await read()).filter(({ type }) => type === 'upcoming');
   const deadline = Date.now() + 30_000;
   while ((await upcoming()).length < 3) {
     if (Date.now() > deadline) throw new Error(`nothing was captioned ahead: ${JSON.stringify(await read()).slice(0, 600)}`);
   }
-  if (await page<string>(OVERLAY_TEXT)) throw new Error('a caption was shown before its time');
+  if (await page<string>(overlayText)) throw new Error('a caption was shown before its time');
   const lines = (await upcoming()).sort((a, b) => a.startSeconds! - b.startSeconds!);
   console.log(lines.map(({ startSeconds, event }) => `${startSeconds!.toFixed(1)} s: ${event?.caption?.text}`).join('\n'));
   const shownAfter = (position: number, seconds: number) => page<string>(`(async () => {
@@ -220,7 +233,7 @@ async function checkAhead(path: string) {
     await clip.play();
     await new Promise((resolve) => { clip.ontimeupdate = () => { if (clip.currentTime > ${position + seconds}) resolve(); }; });
     clip.pause();
-    return ${OVERLAY_TEXT};
+    return ${overlayText};
   })()`);
   const first = await shownAfter(0, lines[0]!.startSeconds! + 1);
   if (!first.includes(lines[0]!.event!.caption!.text)) throw new Error(`the first line was not shown in time: ${first}`);
@@ -304,6 +317,7 @@ try {
   await checkAhead('/ahead');
   await checkAhead('/ahead-mp4');
   await checkAhead('/ahead-mp3');
+  await checkAhead('/ahead-frame', { inFrame: true });
 } finally {
   await browser.quit();
   await browser.deleteProfile();

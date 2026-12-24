@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { AheadPlan } from './ahead-plan.ts';
-import { aheadScript, siteToAsk } from './ahead-sites.ts';
+import { aheadScripts, siteToAsk } from './ahead-sites.ts';
 import { Mp3Sound } from './mp3-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
@@ -145,13 +145,17 @@ describe('ahead sites', () => {
     expect(siteToAsk(undefined, covered)).toBeUndefined();
   });
 
-  test('reads ahead on allowed sites, never twice where the manifest already does', () => {
-    expect(aheadScript([], covered)).toBeUndefined();
-    expect(aheadScript(['chrome://favicon/*'], covered)).toBeUndefined();
-    const script = aheadScript(['https://soundcloud.com/*', 'https://*/*'], covered)!;
-    expect(script.matches).toEqual(['https://soundcloud.com/*', 'https://*/*']);
-    expect(script.excludeMatches).toEqual(covered);
-    expect([script.world, script.runAt]).toEqual(['MAIN', 'document_start']);
+  test('reads ahead on allowed sites and in their frames, never twice where the manifest already does', () => {
+    expect(aheadScripts([], covered)).toEqual([]);
+    expect(aheadScripts(['chrome://favicon/*'], covered)).toEqual([]);
+    const [reader, starter] = aheadScripts(['https://soundcloud.com/*', 'https://*/*'], covered);
+    for (const script of [reader!, starter!]) {
+      expect(script.matches).toEqual(['https://soundcloud.com/*', 'https://*/*']);
+      expect(script.excludeMatches).toEqual(covered);
+      expect(script.allFrames).toBe(true);
+    }
+    expect([reader!.js, reader!.world, reader!.runAt]).toEqual([['ahead-reader.js'], 'MAIN', 'document_start']);
+    expect([starter!.js, starter!.world]).toEqual([['frame-starter.js'], undefined]);
   });
 });
 

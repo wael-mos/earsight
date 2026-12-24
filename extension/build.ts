@@ -15,7 +15,7 @@ await cp(join(here, 'public'), dist, { recursive: true });
 if (TEST_SITE) {
   const manifest = Bun.file(join(dist, 'manifest.json'));
   const { content_scripts, ...rest } = await manifest.json();
-  content_scripts[0].matches = [TEST_SITE];
+  for (const script of content_scripts) script.matches = [TEST_SITE];
   await Bun.write(manifest, JSON.stringify({ ...rest, content_scripts, host_permissions: [TEST_SITE] }));
 }
 if (EXTRA_PAGE) await Bun.write(join(dist, `${EXTRA_PAGE}.html`), `<!doctype html><title>${EXTRA_PAGE}</title>`);
@@ -49,5 +49,5 @@ await Bun.build({
 });
 
 // Injected scripts cannot be ES modules.
-const injected = [src('content.ts'), src('ahead-reader.ts')];
+const injected = [src('content.ts'), src('ahead-reader.ts'), src('frame-starter.ts')];
 await Bun.build({ entrypoints: injected, outdir: dist, target: 'browser', format: 'iife' });

@@ -89,12 +89,23 @@ model.append(...modelNames.map((name) => new Option(`${MODELS[name].label} (${gi
 
 const ASKED = 'aheadAsked';
 
-/** A site is asked about once, when captions start there. Reading ahead begins with its next page. */
-async function readAheadQuestion(tab: chrome.tabs.Tab | undefined): Promise<{ site: string; asked: string[] } | undefined> {
-  const site = siteToAsk(tab?.url, coveredSites());
-  if (!site || (await chrome.permissions.contains({ origins: [site] }))) return undefined;
+/** Where the page's frames come from, since players are often in one. Nothing on pages the extension may not read. */
+async function frameUrls(tabId: number): Promise<string[]> {
+  const read = () => [...document.querySelectorAll('iframe')].map(({ src }) => src).filter((src) => /^https?:/.test(src));
+  const [page] = await chrome.scripting.executeScript({ target: { tabId }, func: read }).catch(() => []);
+  return page?.result ?? [];
+}
+
+/** A site, the page's or a frame's, is asked about once, when captions start there. Reading ahead begins with its next page. */
+async function readAheadQuestion(tab: chrome.tabs.Tab | undefined): Promise<{ sites: string[]; asked: string[] } | undefined> {
+  if (tab?.id === undefined) return undefined;
   const asked = ((await chrome.storage.local.get(ASKED))[ASKED] as string[] | undefined) ?? [];
-  return asked.includes(site) ? undefined : { site, asked };
+  const found = [tab.url, ...(await frameUrls(tab.id))].map((url) => siteToAsk(url, coveredSites()));
+  const sites: string[] = [];
+  for (const site of new Set(found)) {
+    if (site && !asked.includes(site) && !(await chrome.permissions.contains({ origins: [site] }))) sites.push(site);
+  }
+  return sites.length > 0 ? { sites, asked } : undefined;
 }
 
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -108,8 +119,8 @@ toggle.onclick = async () => {
       // Sent first, because the browser's question can close this popup. Asked during the click, as it must be.
       const starting = tell({ target: 'background', type: 'start', tabId: tab!.id! });
       if (question) {
-        void chrome.storage.local.set({ [ASKED]: [...question.asked, question.site] });
-        void chrome.permissions.request({ origins: [question.site] }).catch(() => undefined);
+        void chrome.storage.local.set({ [ASKED]: [...question.asked, ...question.sites] });
+        void chrome.permissions.request({ origins: question.sites }).catch(() => undefined);
       }
       await starting;
     }
