@@ -1,5 +1,6 @@
 // Runs among the page's own scripts, before them, on YouTube and on sites the user allowed. Notes the sound the player
 // downloads, so that it can be captioned before it is heard. The player must never notice, whatever happens here.
+import { Mp3Sound } from './mp3-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
@@ -14,6 +15,7 @@ interface Parser {
 function parserFor(type: string): Parser | undefined {
   if (/^audio\/webm\b.*\bopus\b/.test(type)) return new WebmSound();
   if (/^audio\/mp4\b.*\bmp4a\b/.test(type)) return new Mp4Sound();
+  if (/^audio\/(mpeg|mp3)\b/.test(type)) return new Mp3Sound();
   return undefined;
 }
 

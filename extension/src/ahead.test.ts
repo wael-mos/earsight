@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { AheadPlan } from './ahead-plan.ts';
 import { aheadScript, siteToAsk } from './ahead-sites.ts';
+import { Mp3Sound } from './mp3-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
@@ -98,6 +99,38 @@ describe('Mp4Sound', () => {
 
   test('refuses a fragment that comes before its header', () => {
     expect(() => new Mp4Sound().push(Uint8Array.from(fragment(u32(0), [1024])))).toThrow();
+  });
+});
+
+describe('Mp3Sound', () => {
+  // MPEG-1 Layer III at 128 kbit/s and 44.1 kHz, 417 bytes; MPEG-2 at 64 kbit/s and 22.05 kHz, 208 bytes.
+  const frame = (mark: number) => [0xff, 0xfb, 0x90, 0x00, ...Array<number>(413).fill(mark)];
+  const half = (mark: number) => [0xff, 0xf3, 0x80, 0xc4, ...Array<number>(204).fill(mark)];
+  const FULL = 1152 / 44100;
+
+  test('times start at each part, and a frame cut between two parts belongs to the second', () => {
+    const mp3 = new Mp3Sound();
+    const [first] = mp3.push(Uint8Array.from([...frame(1), ...frame(2).slice(0, 200)]));
+    expect([first!.startSeconds, first!.endSeconds]).toEqual([0, FULL]);
+    expect([...first!.bytes]).toEqual(frame(1));
+    const [second] = mp3.push(Uint8Array.from([...frame(2).slice(200), ...frame(3)]));
+    expect(second!.startSeconds).toBe(0);
+    expect(second!.endSeconds).toBeCloseTo(2 * FULL);
+    expect([...second!.bytes]).toEqual([...frame(2), ...frame(3)]);
+  });
+
+  test('skips tags and anything else that is not a frame', () => {
+    const tag = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 5, 9, 9, 9, 9, 9];
+    const [piece] = new Mp3Sound().push(Uint8Array.from([...tag, 1, 2, 3, ...frame(1), ...half(2)]));
+    expect(piece!.endSeconds).toBeCloseTo(FULL + 576 / 22050);
+    expect([...piece!.bytes]).toEqual([...frame(1), ...half(2)]);
+  });
+
+  test('carries on after an unfinished frame was aborted', () => {
+    const mp3 = new Mp3Sound();
+    expect(mp3.push(Uint8Array.from(frame(1).slice(0, 100)))).toEqual([]);
+    mp3.abort();
+    expect([...mp3.push(Uint8Array.from(frame(2)))[0]!.bytes]).toEqual(frame(2));
   });
 });
 

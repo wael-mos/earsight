@@ -81,6 +81,23 @@ source.addEventListener('sourceopen', async () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
+// The first half minute of an MP3 from an audio element that is not on the page, as Deezer plays: parts of 60 KiB that
+// cut frames in two, placed by the browser one after another.
+const AHEAD_MP3_PAGE = `<!doctype html><title>ahead mp3</title><script type="module">
+const clip = (globalThis.clip = new Audio());
+const source = new MediaSource();
+source.addEventListener('sourceopen', async () => {
+  const buffer = source.addSourceBuffer('audio/mpeg');
+  const bytes = new Uint8Array(await (await fetch('/clip.mp3')).arrayBuffer());
+  for (let at = 0; at < bytes.length; at += 61440) {
+    buffer.appendBuffer(bytes.subarray(at, at + 61440));
+    await new Promise((resolve) => buffer.addEventListener('updateend', resolve, { once: true }));
+  }
+  source.endOfStream();
+});
+clip.src = URL.createObjectURL(source);
+</script>`;
+
 interface EngineEvent {
   type: string;
   at: number;
@@ -92,11 +109,14 @@ interface EngineEvent {
 
 const clip = await readFile(CLIP);
 const clipMp4 = await readFile(join(import.meta.dirname, 'fixtures/speech-fr.m4a'));
+const clipMp3 = (await readFile(join(import.meta.dirname, 'fixtures/sun-tzu.mp3'))).subarray(0, 260_000);
 const PAGES: Record<string, [string, string | Buffer]> = {
   '/clip.wav': ['audio/wav', clip],
   '/clip.m4a': ['audio/mp4', clipMp4],
   '/ahead': ['text/html', AHEAD_PAGE],
   '/ahead-mp4': ['text/html', AHEAD_MP4_PAGE],
+  '/clip.mp3': ['audio/mpeg', clipMp3],
+  '/ahead-mp3': ['text/html', AHEAD_MP3_PAGE],
 };
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
@@ -283,6 +303,7 @@ try {
   await stopCaptions(restarted);
   await checkAhead('/ahead');
   await checkAhead('/ahead-mp4');
+  await checkAhead('/ahead-mp3');
 } finally {
   await browser.quit();
   await browser.deleteProfile();
