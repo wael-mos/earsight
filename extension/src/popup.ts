@@ -20,6 +20,7 @@ const backgroundColor = find<HTMLInputElement>('backgroundColor');
 const lines = find<HTMLSelectElement>('lines');
 const markSpeakers = find<HTMLInputElement>('markSpeakers');
 const everySite = find<HTMLInputElement>('everySite');
+const playProtectedLate = find<HTMLInputElement>('playProtectedLate');
 
 const names = new Intl.DisplayNames(undefined, { type: 'language' });
 const gigabytes = (name: ModelName) => downloadBytes(modelsFor(name, undefined)) / 1e9;
@@ -71,6 +72,7 @@ function showSettings(settings: Settings): void {
   backgroundColor.value = settings.backgroundColor;
   lines.value = String(settings.lines);
   markSpeakers.checked = settings.markSpeakers;
+  playProtectedLate.checked = settings.playProtectedLate;
   const sample = document.querySelector<HTMLElement>('#preview span')!;
   sample.style.fontSize = `${settings.textSize * 3.6}px`;
   sample.style.color = settings.textColor;
@@ -157,8 +159,9 @@ textColor.oninput = () => void change({ textColor: textColor.value });
 backgroundColor.oninput = () => void change({ backgroundColor: backgroundColor.value });
 lines.onchange = () => void change({ lines: Number(lines.value) });
 markSpeakers.onchange = () => void change({ markSpeakers: markSpeakers.checked });
+playProtectedLate.onchange = () => void change({ playProtectedLate: playProtectedLate.checked });
 find('reset').onclick = () => {
-  const { model: _model, language: _language, ...appearance } = DEFAULT_SETTINGS;
+  const { model: _model, language: _language, playProtectedLate: _late, ...appearance } = DEFAULT_SETTINGS;
   void change(appearance);
 };
 

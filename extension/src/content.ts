@@ -48,28 +48,36 @@ function readFile(url: string, deliver: (message: ReaderMessage) => void): void 
 function listen(): void {
   feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds), readFile);
   feeder.start();
-  followProtectedSound();
+  void followProtectedSound();
 }
 
 /** What the engine was last told about protected sound in this session. */
 let delayTold: SoundDelay = 'off';
 let followingPlayers = false;
+/** The viewer chooses it: the sound then starts 9 s after play and after each skip. */
+let playLate = false;
 const DELAY_FOR: Record<string, SoundDelay> = { playing: 'playing', pause: 'paused', seeking: 'seeking' };
 
 function tellDelay(state: SoundDelay): void {
+  if (state !== 'off' && !playLate) return;
   if (state === delayTold && state !== 'seeking') return;
   delayTold = state;
   tellEngine({ target: 'engine', type: 'sound-delay', state });
+}
+
+function delayPlayingSound(): void {
+  const playing = [...document.querySelectorAll<HTMLMediaElement>('video, audio')].find((media) => !media.paused && !media.muted);
+  if (playing?.mediaKeys) tellDelay('playing');
 }
 
 /**
  * Sound protected by DRM, as on Spotify, cannot be read ahead. The engine plays it late instead, following the
  * player, and captions come before it is heard. Other sound is played on time.
  */
-function followProtectedSound(): void {
+async function followProtectedSound(): Promise<void> {
   delayTold = 'off';
-  const playing = [...document.querySelectorAll<HTMLMediaElement>('video, audio')].find((media) => !media.paused && !media.muted);
-  if (playing?.mediaKeys) tellDelay('playing');
+  playLate = (await loadSettings()).playProtectedLate;
+  delayPlayingSound();
   if (followingPlayers) return;
   followingPlayers = true;
   // Media events do not bubble, so this listens on the way down.
@@ -141,4 +149,9 @@ if (!globalThis.captionsInjected) {
     { capture: true },
   );
   onSettingsChanged((settings) => void overlay?.then((view) => view.applySettings(settings)));
+  onSettingsChanged(({ playProtectedLate }) => {
+    playLate = playProtectedLate;
+    if (!playLate) tellDelay('off');
+    else if (feeder) delayPlayingSound();
+  });
 }

@@ -144,6 +144,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
   '/ahead-file': ['text/html', AHEAD_FILE_PAGE],
   '/delay': ['text/html', DELAY_PAGE],
+  '/delay-late': ['text/html', DELAY_PAGE],
 };
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
@@ -201,7 +202,7 @@ async function openPage(url: string) {
 
 const OVERLAY_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('.panel')?.textContent).join('')`;
 
-async function startCaptions(path = '/') {
+async function startCaptions(path = '/', settings: Record<string, unknown> = {}) {
   if (loadedIn !== browser) {
     await browser.send('Extensions.loadUnpacked', { path: EXTENSION });
     loadedIn = browser;
@@ -214,7 +215,7 @@ async function startCaptions(path = '/') {
     globalThis.events = [];
     chrome.runtime.onMessage.addListener((m) => { if (m.target === 'ui') events.push({ ...m, at: Date.now() }); });
     const tab = (await chrome.tabs.query({})).find((t) => t.url === ${JSON.stringify(address)});
-    await chrome.storage.local.set({ model: ${JSON.stringify(process.argv[3] ?? 'cohere')} });
+    await chrome.storage.local.set({ model: ${JSON.stringify(process.argv[3] ?? 'cohere')}, playProtectedLate: false, ...${JSON.stringify(settings)} });
     return chrome.runtime.sendMessage({ target: 'background', type: 'start', tabId: tab.id });
   })()`);
   if (!reply.ok) throw new Error(`start failed: ${reply.message}`);
@@ -262,9 +263,10 @@ async function checkAhead(path: string, { inFrame = false } = {}) {
   await stopCaptions(popup);
 }
 
-/** Protected sound is played 9 s late, so its first line has to wait for it instead of coming live. */
-async function checkDelay() {
-  const { page, popup } = await startCaptions('/delay');
+/** Protected sound is played 9 s late when the viewer asks for it, so its first line waits for it instead of coming live. */
+async function checkDelay(playLate: boolean) {
+  // Each check has a page of its own: captions start on the first tab with that address.
+  const { page, popup } = await startCaptions(playLate ? '/delay-late' : '/delay', { playProtectedLate: playLate });
   if (!(await page<boolean>('globalThis.keysReady === true'))) throw new Error('the player got no DRM keys');
   const playedAt = await page<number>('clip.play().then(() => Date.now())');
   let shownAfter: number | undefined;
@@ -274,8 +276,9 @@ async function checkDelay() {
     shownAfter = (Date.now() - playedAt) / 1000;
   }
   if (!text.toLowerCase().includes('bonsoir')) throw new Error(`nothing was shown while the sound was played late: ${text}`);
-  if (shownAfter! < 7.5 || shownAfter! > 11) throw new Error(`the first line came ${shownAfter!.toFixed(1)} s after play instead of with its late sound`);
-  console.log(`DELAY OK: the first line came ${shownAfter!.toFixed(1)} s after play, with the sound played 9 s late: ${text}`);
+  const [earliest, latest] = playLate ? [7.5, 11] : [0, 5];
+  if (shownAfter! < earliest || shownAfter! > latest) throw new Error(`the first line came ${shownAfter!.toFixed(1)} s after play, playing late: ${playLate}`);
+  console.log(`DELAY OK (${playLate ? 'on' : 'off'}): the first line came ${shownAfter!.toFixed(1)} s after play: ${text}`);
   await stopCaptions(popup);
 }
 
@@ -352,7 +355,8 @@ try {
   await checkAhead('/ahead-mp3');
   await checkAhead('/ahead-frame', { inFrame: true });
   await checkAhead('/ahead-file');
-  await checkDelay();
+  await checkDelay(false);
+  await checkDelay(true);
 } finally {
   await browser.quit();
   await browser.deleteProfile();

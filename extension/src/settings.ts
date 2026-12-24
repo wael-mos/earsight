@@ -16,6 +16,8 @@ export interface Settings {
   markSpeakers: boolean;
   /** Where the viewer dragged the captions, as fractions of the video size. */
   offset: { x: number; y: number };
+  /** Whether sound protected by DRM is played late, so that its captions come before it. */
+  playProtectedLate: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -28,6 +30,7 @@ export const DEFAULT_SETTINGS: Settings = {
   lines: 2,
   markSpeakers: true,
   offset: { x: 0, y: 0 },
+  playProtectedLate: false,
 };
 
 export async function loadSettings(): Promise<Settings> {
