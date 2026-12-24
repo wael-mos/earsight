@@ -12,6 +12,7 @@ const ortDist = join(here, 'node_modules/onnxruntime-web/dist');
 
 await rm(dist, { recursive: true, force: true });
 await cp(join(here, 'public'), dist, { recursive: true });
+await cp(join(here, '../LICENSE'), join(dist, 'LICENSE'));
 if (TEST_SITE) {
   const manifest = Bun.file(join(dist, 'manifest.json'));
   const { content_scripts, ...rest } = await manifest.json();
