@@ -53,11 +53,56 @@ function note(buffer: SourceBuffer, action: (sound: { stream: string; parser: Pa
   }
 }
 
+const streamUrls = new Set<string>();
+
 const { createObjectURL } = URL;
 URL.createObjectURL = (object) => {
   const url = createObjectURL.call(URL, object);
-  if (object instanceof MediaSource) urls.set(object, url);
+  if (object instanceof MediaSource) {
+    urls.set(object, url);
+    streamUrls.add(url);
+  }
   return url;
+};
+
+let holder: HTMLElement | undefined;
+
+/**
+ * Some players, SoundCloud's among them, play from an element that is not on the page, where captions could not find
+ * it. It is kept in a hidden holder instead, which changes nothing that is seen or heard.
+ */
+function keepOnPage(media: HTMLMediaElement): void {
+  if (media.isConnected || !streamUrls.has(media.src)) return;
+  if (!holder?.isConnected) {
+    holder = document.createElement('earsight-media');
+    holder.hidden = true;
+    document.documentElement.append(holder);
+  }
+  holder.append(media);
+}
+
+function follow(media: HTMLMediaElement): void {
+  try {
+    keepOnPage(media);
+  } catch (error) {
+    console.warn('Earsight cannot follow this player.', error);
+  }
+}
+
+// The sound is often downloaded before it plays, so the element is kept as soon as it gets its stream.
+const source = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')!;
+Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+  ...source,
+  set(this: HTMLMediaElement, value: string) {
+    source.set!.call(this, value);
+    follow(this);
+  },
+});
+const { play } = HTMLMediaElement.prototype;
+HTMLMediaElement.prototype.play = function () {
+  const playing = play.call(this);
+  follow(this);
+  return playing;
 };
 
 const { addSourceBuffer, endOfStream } = MediaSource.prototype;

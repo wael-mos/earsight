@@ -68,8 +68,9 @@ source.addEventListener('sourceopen', () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
-// The same three times as fragmented MP4 with AAC in an audio element, the way music sites and hls.js or dash.js play.
-const AHEAD_MP4_PAGE = `<!doctype html><title>ahead mp4</title><audio id="clip"></audio><script type="module">
+// The same three times as fragmented MP4 with AAC, from an audio element that is not on the page, as SoundCloud plays.
+const AHEAD_MP4_PAGE = `<!doctype html><title>ahead mp4</title><script type="module">
+const clip = (globalThis.clip = new Audio());
 const source = new MediaSource();
 source.addEventListener('sourceopen', async () => {
   const buffer = source.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
