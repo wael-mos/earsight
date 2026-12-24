@@ -167,7 +167,14 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 
 ### Extension shell
 
-- Permissions: `tabCapture`, `offscreen`, `storage`, `unlimitedStorage`, `activeTab`, `scripting`; a `commands` shortcut. No host permissions for websites: pressing Start grants access to that tab only. The model host is listed only if its downloads require it.
+- Permissions: `tabCapture`, `offscreen`, `storage`, `unlimitedStorage`, `activeTab`, `scripting`; a `commands` shortcut. No host permissions for websites at install: pressing Start grants access to that tab only. Websites are optional host permissions, asked for one site at a time (see reading ahead below). The model host is listed only if its downloads require it.
+
+### Reading the sound ahead
+
+- A page script (`ahead-reader.ts`, in the page's own world, before its scripts) notes the sound a player hands to MediaSource, cuts it into pieces that decode on their own, and the engine captions them up to 30 s before they are heard. Captions are shown 0.5 s before their line, by the browser's own text track timing, also after a pause, a skip or a change of speed.
+- Formats: WebM with Opus (YouTube, `webm-sound.ts`) and fragmented MP4 with AAC (SoundCloud, hls.js and dash.js players, `mp4-sound.ts`). A buffer that holds the picture too is left alone. Encrypted sound (Spotify, Apple Music, Netflix) cannot be read, and live streams have only seconds ahead; those keep live captions, about 4 s late.
+- YouTube is read ahead from the manifest. Any other site is asked about once, the first time captions start there; once allowed, the page script is registered for it (`registerContentScripts`, world `MAIN`, `document_start`) and works from its next page on. Asking for all sites at install would bring the browser's "read and change all your data" warning.
+- Measured 2026-12-24 on 3 Jam-ALT songs (English, French, Spanish) as fragmented MP4 in an audio element, against the same file played as a plain audio source and captioned live: lines shown before they are sung 149 of 151 against 44 of 152; median 3.2 s early against 3.0 s late; wrong words 9.2% against 9.0%.
 - Offscreen reason is `USER_MEDIA`. `AUDIO_PLAYBACK` closes the document after 30 s of silence.
 - The document stays alive between Stop and Start, so models are not recompiled.
 - The hot path is driven by audio events, never by timers or `requestAnimationFrame`.
