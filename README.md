@@ -1,36 +1,83 @@
-# Earsight: Real-Time Local Subtitles
+# Earsight
 
-Captions for any browser tab, made on your own graphics card. Speech and songs are captioned in the language they are in, and the sound never leaves your computer.
+**Live captions for anything that plays in your browser, speech and songs, made on your own graphics card.**
 
-- Cohere Transcribe 2 writes the 14 languages it knows, Whisper large-v3 Turbo all others and finds which language is spoken.
-- Songs: a second voice detector finds singing that music hides, and a music remover takes the music out before captioning.
-- On YouTube, the sound the player has already downloaded is captioned up to 30 s ahead, so lines appear as they are sung. Elsewhere captions follow the sound live, about 4 s late.
-- Doubt stays visible: `(?)` marks text that may be wrong, and `[3 s not captioned]` marks a gap.
+Earsight is a free, open-source extension for Chrome and other Chromium browsers. It writes down what is said or sung in a tab, in the original language. The sound never leaves your computer, and there is no account and no subscription.
 
-See [PLAN.md](PLAN.md) for the design, the measurements behind it and the known limits.
+![Earsight captions a conversation, marking a word it is unsure of, and then a song](docs/demo.webp)
+
+<sub>Real captions, recorded in real time on an RTX 5080 and shown without sound. Excerpts from <i>Sintel</i>, © copyright Blender Foundation | <a href="https://durian.blender.org">durian.blender.org</a>, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</sub>
+
+It is made for two things:
+
+- **Following what you cannot hear.** Earsight is built with deaf and hard-of-hearing people in mind, for the videos, streams and podcasts that come without captions. It shows its doubts, because you may have no way to check the sound: `(?)` marks text that may be wrong, and `[3 s not captioned]` marks a gap.
+- **Singing along.** Most captions give up when the music starts. Earsight finds the voice under the music, takes the music out and captions the words. On YouTube and some other music sites, the lines appear just before they are sung.
+
+Earsight has not been tested with deaf and hard-of-hearing people yet, so please do not rely on it for anything important. If you are deaf or hard of hearing, [your feedback](https://github.com/wael-mos/earsight/issues) is what the project needs most.
+
+## What you need
+
+- **A strong graphics card**, with WebGPU and 16-bit shader support. Only an RTX 5080 has been measured so far, so reports from other cards are welcome. Without a suitable card, Earsight says so and stops.
+- **Chrome or another Chromium browser**, version 140 or newer. Chrome and Helium on Windows 11 have been tested.
+- **About 3.7 GB of disk space** for the caption models, which are downloaded once.
+
+## Install
+
+1. Download the zip from the [latest release](https://github.com/wael-mos/earsight/releases/latest) and unzip it into a folder you will keep.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Choose **Load unpacked** and select the `earsight` folder from the zip.
+4. Open a tab that plays sound, click the extension and press **Start captions**, or press `Alt+Shift+C`.
+
+The first start downloads the caption models, about 3.4 GB, and the first song adds the music remover, 0.24 GB. Every file is checked against a pinned checksum and kept, so later starts download nothing.
+
+To update, replace the files in the same `earsight` folder, press the reload arrow on `chrome://extensions` and refresh the tab. Moving the folder or removing the extension deletes the settings and the downloaded models.
+
+## Use
+
+- Words appear while they are spoken. Dimmed words may still change.
+- Drag the captions to move them. Double-click them to put them back.
+- Point at the captions and choose **Earlier captions** to read what you missed.
+- The popup sets the spoken language (or finds it), the caption model, text size, colours and the number of lines.
+- **Mark who is talking** starts a new speaker's words with a dash and a colour. It can still take one person for two.
+
+Muting the player also silences what Earsight hears. Lower your speakers instead.
+
+### When the captions appear
+
+| Where | Timing |
+|---|---|
+| YouTube | Just before the words are heard |
+| Other sites you allow, when their player can be read ahead | Just before the words are heard |
+| Everything else, including live streams | About 4 s after the words |
+
+Earsight asks once per site, or for all of them with **Read ahead on every site**. Copy-protected sound cannot be read ahead. For that, **Play protected music 9 s late** delays the sound so that the captions come first.
 
 ## How well it works
 
-Measured on the author's RTX 5080, wrong words in the whole recording:
+Wrong words in the whole recording, measured on an RTX 5080:
 
 | Recordings | Wrong words |
 |---|---|
-| An 8-minute English audiobook clip (`bun run accuracy`) | 1 in 1,194 |
+| An 8-minute English audiobook clip | 1 in 1,194 |
 | 81 speech clips in 9 languages, clean, noisy and with music | 5.8% |
 | 144 further speech clips | 7.6% |
 | 24 songs from Jam-ALT, language found automatically | 20.5% |
 | 17 fast rap, pop and mixed-language songs | 24 to 27% |
 
-Heavily processed vocals, such as the vocal chops in Fred again.. songs, are still mostly missed.
+So clear speech is close to exact, and in songs about one word in five is still wrong or missing. Heavily processed vocals, such as the vocal chops in Fred again.. songs, are mostly missed.
 
-## Requirements
+## How it works
 
-- A Chromium browser, version 133 or newer. Chrome and Helium on Windows 11 have been tested.
-- A graphics card with WebGPU and 16-bit shader support. Captions never fall back to the processor: without such a card the extension says so and stops.
-- About 3.7 GB of space for the models.
-- To build: Rust with the `wasm32-unknown-unknown` target, `wasm-pack` and Bun. The browser tests also need Node 24.
+- Cohere Transcribe 2 writes the 14 languages it knows. Whisper large-v3 Turbo writes all others and finds which language is spoken. Both run in the browser through ONNX Runtime on WebGPU.
+- A second voice detector finds singing that music hides, and a music remover takes the music out before captioning.
+- Where a player has already downloaded the sound, Earsight captions it up to 30 s ahead.
+- The audio processing is written in Rust and compiled to WebAssembly.
 
-## Build
+See [PLAN.md](PLAN.md) for the design, the measurements behind it and the known limits.
+
+## Build it yourself
+
+You need Rust, `wasm-pack` and Bun. The browser tests also need Node 24.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -42,24 +89,9 @@ bun run build:dsp
 bun run build
 ```
 
-## Install
+Then load `extension/dist` as in [Install](#install).
 
-1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Choose **Load unpacked** and select `extension/dist`.
-3. Open a tab that plays sound, click the extension and press **Start captions**, or press `Alt+Shift+C`.
-
-The first start downloads the caption models, about 3.4 GB, and the first song adds the music remover, 0.24 GB. Every file is checked against a pinned revision and checksum and kept, so later starts download nothing. Removing the extension deletes them, and so does moving the project folder, because the extension's ID comes from its path. To update, rebuild, press the reload arrow on `chrome://extensions` and refresh the tab.
-
-## Use
-
-- Words appear while they are spoken. Dimmed words may still change.
-- Drag the captions to move them. Double-click them to put them back.
-- Point at the captions and choose **Earlier captions** to read what you missed.
-- The popup sets the spoken language (or finds it), the caption model, text size, colours, the number of lines, and **Mark who is talking**, which starts a new speaker's words with a dash and a colour.
-
-Muting the player also silences what the extension hears. Lower your speakers instead.
-
-## Test
+### Test
 
 ```sh
 cd rust-dsp && cargo test
@@ -74,6 +106,6 @@ cd extension && bun run accuracy cohere fp16 chrome
 
 ## Licenses
 
-Earsight's code: see [LICENSE](LICENSE).
+Earsight's code: MIT, see [LICENSE](LICENSE).
 
-Models shipped in `extension/public`: Silero VAD (MIT), FireRedVAD (Apache 2.0), CAM++ from Wespeaker (Apache 2.0) and pyannote segmentation 3.0 (MIT). Models downloaded on first use: Cohere Transcribe 2 (Apache 2.0), Whisper large-v3 Turbo (MIT), Whisper small (Apache 2.0) and the mel-band roformer Kara2 student (Apache 2.0). `extension/fixtures/sun-tzu.mp3` is a public domain LibriVox recording.
+Models shipped in `extension/public`: Silero VAD (MIT), FireRedVAD (Apache 2.0), CAM++ from Wespeaker (Apache 2.0) and pyannote segmentation 3.0 (MIT). Models downloaded on first use: Cohere Transcribe 2 (Apache 2.0), Whisper large-v3 Turbo (MIT), Whisper small (Apache 2.0) and the mel-band roformer Kara2 student (Apache 2.0). Their license texts, and those of the libraries in the build, are in [THIRD-PARTY-LICENSES.txt](extension/public/THIRD-PARTY-LICENSES.txt). `extension/fixtures/sun-tzu.mp3` is a public domain LibriVox recording.
