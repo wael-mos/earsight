@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { transcribeWith } from './caption-models.ts';
 import { pageStarts } from './caption-pages.ts';
 import { deservesRetry, judge, losesWords, nextHint, repeatsItself, wordsAfter } from './caption-quality.ts';
+import { DelayLine } from './delay-line.ts';
+import { DelayedCaptions } from './delayed-captions.ts';
 import { createDetokenizer, createPieceDetokenizer } from './detokenizer.ts';
 import { EarlierPhrases } from './earlier-phrases.ts';
 import { nextState, STOPPED } from './engine-state.ts';
@@ -419,4 +421,65 @@ test('piece detokenizer restores spaces and lone bytes and drops special tokens'
   const vocab = { '▁d': 0, '<0xC3>': 1, '<0xA9>': 2, 'jà': 3, '<|fr|>': 4 };
   const detokenize = createPieceDetokenizer({ model: { vocab }, added_tokens: [{ id: 4 }] });
   expect(detokenize([4, 0, 1, 2, 3])).toBe(' déjà');
+});
+
+describe('DelayLine', () => {
+  // 1,280 frames a second, so 0.5 s is five blocks of 128.
+  const block = (value: number) => new Float32Array(128).fill(value);
+  const run = (line: DelayLine, value: number, time = value) => {
+    const [left, right] = [new Float32Array(128), new Float32Array(128)];
+    const played = line.process(block(value), block(-value), time, left, right);
+    return { played, left: left[0], right: right[0] };
+  };
+
+  test('plays on time until the player is protected, then the delay later', () => {
+    const line = new DelayLine(1280, 0.5);
+    expect(run(line, 1)).toEqual({ played: 1, left: 1, right: -1 });
+    line.set('playing');
+    for (let n = 2; n <= 6; n++) expect(run(line, n)).toEqual({ played: undefined, left: 0, right: 0 });
+    expect(run(line, 7)).toEqual({ played: 2, left: 2, right: -2 });
+  });
+
+  test('waits while the player pauses, and starts again empty after a skip', () => {
+    const line = new DelayLine(1280, 0.5);
+    line.set('playing');
+    for (let n = 1; n <= 5; n++) run(line, n);
+    line.set('paused');
+    expect(run(line, 0, 6)).toEqual({ played: undefined, left: 0, right: 0 });
+    line.set('playing');
+    expect(run(line, 7).played).toBe(1);
+    line.set('seeking');
+    for (let n = 8; n <= 12; n++) expect(run(line, n).played).toBeUndefined();
+    expect(run(line, 13).played).toBe(8);
+  });
+});
+
+describe('DelayedCaptions', () => {
+  const caption = (startSeconds: number, durationSeconds: number) => ({
+    target: 'ui' as const,
+    type: 'caption' as const,
+    caption: { text: 'x', uncertain: false, language: 'en', parts: [], startSeconds, durationSeconds, latencyMs: 0 },
+  });
+  const preview = (text: string) => ({
+    target: 'ui' as const,
+    type: 'preview' as const,
+    preview: { text, stableLength: 0, speaker: undefined, latencyMs: 0 },
+  });
+
+  test('shows each caption half a second before its sound is played, in order', () => {
+    const held = new DelayedCaptions();
+    held.add(caption(12, 2), 12);
+    held.add(caption(10, 2), 10);
+    expect(held.due(9.4)).toEqual([]);
+    expect(held.due(9.5).map((event) => event.type === 'caption' && event.caption.startSeconds)).toEqual([10]);
+    expect(held.due(11.5)).toHaveLength(1);
+  });
+
+  test('a finished caption replaces the waiting previews of its phrase only', () => {
+    const held = new DelayedCaptions();
+    held.add(preview('early'), 10);
+    held.add(preview('next phrase'), 14);
+    held.add(caption(10, 3), 10);
+    expect(held.due(20).map((event) => event.type)).toEqual(['caption', 'preview']);
+  });
 });

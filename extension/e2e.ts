@@ -98,6 +98,14 @@ source.addEventListener('sourceopen', async () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
+// The clip from a player with DRM keys, as Spotify's has: its sound cannot be read ahead, so it is played late.
+const DELAY_PAGE = `<!doctype html><title>delay</title><video id="clip" src="/clip.wav"></video><script type="module">
+const config = [{ initDataTypes: ['keyids'], audioCapabilities: [{ contentType: 'audio/webm; codecs="opus"' }] }];
+const access = await navigator.requestMediaKeySystemAccess('org.w3.clearkey', config);
+await clip.setMediaKeys(await access.createMediaKeys());
+globalThis.keysReady = true;
+</script>`;
+
 // A plain MP3 file in an audio element that is not on the page, as Bandcamp and Audiomack play their songs.
 const AHEAD_FILE_PAGE = `<!doctype html><title>ahead file</title><script>
 const clip = (globalThis.clip = new Audio());
@@ -135,6 +143,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/ahead-mp3': ['text/html', AHEAD_MP3_PAGE],
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
   '/ahead-file': ['text/html', AHEAD_FILE_PAGE],
+  '/delay': ['text/html', DELAY_PAGE],
 };
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
@@ -253,6 +262,23 @@ async function checkAhead(path: string, { inFrame = false } = {}) {
   await stopCaptions(popup);
 }
 
+/** Protected sound is played 9 s late, so its first line has to wait for it instead of coming live. */
+async function checkDelay() {
+  const { page, popup } = await startCaptions('/delay');
+  if (!(await page<boolean>('globalThis.keysReady === true'))) throw new Error('the player got no DRM keys');
+  const playedAt = await page<number>('clip.play().then(() => Date.now())');
+  let shownAfter: number | undefined;
+  let text = '';
+  while (Date.now() - playedAt < 14_000 && !text) {
+    text = await page<string>(OVERLAY_TEXT);
+    shownAfter = (Date.now() - playedAt) / 1000;
+  }
+  if (!text.toLowerCase().includes('bonsoir')) throw new Error(`nothing was shown while the sound was played late: ${text}`);
+  if (shownAfter! < 7.5 || shownAfter! > 11) throw new Error(`the first line came ${shownAfter!.toFixed(1)} s after play instead of with its late sound`);
+  console.log(`DELAY OK: the first line came ${shownAfter!.toFixed(1)} s after play, with the sound played 9 s late: ${text}`);
+  await stopCaptions(popup);
+}
+
 /** As the popup and the shortcut do: a start while captions run would drop the new tab's first events. */
 function stopCaptions(popup: Awaited<ReturnType<typeof startCaptions>>['popup']) {
   return popup(`new Promise((resolve, reject) => {
@@ -326,6 +352,7 @@ try {
   await checkAhead('/ahead-mp3');
   await checkAhead('/ahead-frame', { inFrame: true });
   await checkAhead('/ahead-file');
+  await checkDelay();
 } finally {
   await browser.quit();
   await browser.deleteProfile();

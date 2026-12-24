@@ -1,4 +1,5 @@
 import { AheadFeeder } from './ahead-feeder.ts';
+import type { SoundDelay } from './delay-line.ts';
 import type { ReaderMessage } from './ahead-reader.ts';
 import type { BackgroundCommand, EngineCommand, EngineEvent, FileSound, Message } from './messages.ts';
 import { Overlay } from './overlay.ts';
@@ -47,6 +48,42 @@ function readFile(url: string, deliver: (message: ReaderMessage) => void): void 
 function listen(): void {
   feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds), readFile);
   feeder.start();
+  followProtectedSound();
+}
+
+/** What the engine was last told about protected sound in this session. */
+let delayTold: SoundDelay = 'off';
+let followingPlayers = false;
+const DELAY_FOR: Record<string, SoundDelay> = { playing: 'playing', pause: 'paused', seeking: 'seeking' };
+
+function tellDelay(state: SoundDelay): void {
+  if (state === delayTold && state !== 'seeking') return;
+  delayTold = state;
+  tellEngine({ target: 'engine', type: 'sound-delay', state });
+}
+
+/**
+ * Sound protected by DRM, as on Spotify, cannot be read ahead. The engine plays it late instead, following the
+ * player, and captions come before it is heard. Other sound is played on time.
+ */
+function followProtectedSound(): void {
+  delayTold = 'off';
+  const playing = [...document.querySelectorAll<HTMLMediaElement>('video, audio')].find((media) => !media.paused && !media.muted);
+  if (playing?.mediaKeys) tellDelay('playing');
+  if (followingPlayers) return;
+  followingPlayers = true;
+  // Media events do not bubble, so this listens on the way down.
+  for (const type of Object.keys(DELAY_FOR)) {
+    document.addEventListener(
+      type,
+      ({ target }) => {
+        if (!(target instanceof HTMLMediaElement) || target.muted || !feeder) return;
+        if (target.mediaKeys) tellDelay(DELAY_FOR[type]!);
+        else if (type === 'playing') tellDelay('off');
+      },
+      { capture: true },
+    );
+  }
 }
 /** The page that is captioned may be closing, or the extension may have been updated. */
 const tellEngine = (command: EngineCommand) => void chrome.runtime.sendMessage(command).catch(() => undefined);

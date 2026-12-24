@@ -1,3 +1,4 @@
+import type { SoundDelay } from './delay-line.ts';
 import type { ModelName } from './models.ts';
 
 export interface EngineSettings {
@@ -9,6 +10,8 @@ export interface EngineSettings {
 export type EngineCommand =
   | { target: 'engine'; type: 'start'; streamId: string; tabId: number; settings: EngineSettings }
   | AheadCommand
+  /** The page's player plays sound protected by DRM, which cannot be read ahead, so it is played late instead. */
+  | { target: 'engine'; type: 'sound-delay'; state: SoundDelay }
   | { target: 'engine'; type: 'redetect' }
   | { target: 'engine'; type: 'stop' };
 

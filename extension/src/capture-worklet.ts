@@ -1,4 +1,7 @@
+import { DelayLine, type SoundDelay } from './delay-line.ts';
+
 declare const sampleRate: number;
+declare const currentTime: number;
 declare function registerProcessor(name: string, processor: new () => AudioWorkletProcessor): void;
 declare class AudioWorkletProcessor {
   readonly port: MessagePort;
@@ -41,3 +44,32 @@ class CaptureProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor('capture', CaptureProcessor);
+
+/** How often the playing position is told, as often as captions need it. */
+const REPORT_SECONDS = 0.1;
+
+/** Plays the captured tab, late when the page plays protected sound, and tells which moment of it is playing. */
+class DelayProcessor extends AudioWorkletProcessor {
+  private readonly line = new DelayLine(sampleRate);
+  private reportedAt = -Infinity;
+
+  constructor() {
+    super();
+    this.port.onmessage = ({ data }: MessageEvent<SoundDelay>) => this.line.set(data);
+  }
+
+  process([input]: Float32Array[][], [output]: Float32Array[][]): boolean {
+    const left = output?.[0];
+    if (!left) return true;
+    const right = output[1] ?? left;
+    const inLeft = input?.[0] ?? new Float32Array(left.length);
+    const played = this.line.process(inLeft, input?.[1] ?? inLeft, currentTime, left, right);
+    if (played !== undefined && currentTime - this.reportedAt >= REPORT_SECONDS) {
+      this.reportedAt = currentTime;
+      this.port.postMessage(played);
+    }
+    return true;
+  }
+}
+
+registerProcessor('delay', DelayProcessor);

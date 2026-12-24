@@ -2,6 +2,8 @@ import { AheadListener } from './ahead-listener.ts';
 import type { LoadedModels } from './caption-models.ts';
 import { isUnusable, judge, losesWords, wordsAfter } from './caption-quality.ts';
 import { Captioner } from './captioner.ts';
+import type { SoundDelay } from './delay-line.ts';
+import { DelayedCaptions } from './delayed-captions.ts';
 import { loadInto } from './load-transcriber.ts';
 import {
   describeError,
@@ -93,7 +95,7 @@ class Session {
     ({ segment }) => {
       this.previewText = '';
       this.previewSpeaker = undefined;
-      publish({ target: 'ui', type: 'skipped', seconds: segment.durationSeconds });
+      this.show({ target: 'ui', type: 'skipped', seconds: segment.durationSeconds }, segment.startSeconds);
     },
   );
   private readonly captioner: Captioner;
@@ -106,6 +108,9 @@ class Session {
   private previewSpeaker: number | undefined;
   /** Settles once models are loaded and the speech worker is listening. */
   private ready: Promise<void> = Promise.resolve();
+  /** While protected sound is played late, its captions wait for it. */
+  private delayed = false;
+  private readonly held = new DelayedCaptions();
 
   private constructor(
     private readonly capture: TabCapture,
@@ -113,6 +118,22 @@ class Session {
     readonly tabId: number,
   ) {
     this.captioner = this.newCaptioner();
+    capture.onPlaying((seconds) => {
+      for (const event of this.held.due(seconds)) publish(event);
+    });
+  }
+
+  /** Shown at once, or when its sound comes out of the speakers if that is played late. */
+  private show(event: Parameters<DelayedCaptions['add']>[0], startSeconds: number): void {
+    if (this.delayed) this.held.add(event, startSeconds);
+    else publish(event);
+  }
+
+  /** The sound follows the page's protected player: late while it plays, waiting while it pauses, emptied by a skip. */
+  delaySound(state: SoundDelay): void {
+    if (state === 'off' || state === 'seeking') this.held.clear();
+    this.delayed = state !== 'off';
+    this.capture.delay(state);
   }
 
   /** The capture ID expires within seconds, so the tab is captured before any model is downloaded. */
@@ -148,7 +169,7 @@ class Session {
         this.queue.pushPreview({ segment: event.segment });
         break;
       case 'skipped':
-        publish({ target: 'ui', type: 'skipped', seconds: event.seconds });
+        this.show({ target: 'ui', type: 'skipped', seconds: event.seconds }, this.capture.seconds - event.seconds);
         break;
       case 'stopped':
         this.workerStopped.resolve();
@@ -218,17 +239,16 @@ class Session {
       : await this.captioner.split(written, heardTurns);
     this.captioner.remember(written, keepLive && !unusable ? 'uncertain' : verdict);
     if (text === '') {
-      if (verdict === 'garbled') publish({ target: 'ui', type: 'skipped', seconds: durationSeconds });
+      if (verdict === 'garbled') this.show({ target: 'ui', type: 'skipped', seconds: durationSeconds }, startSeconds);
       return;
     }
     const { language } = result;
     const latencyMs = epochNow() - detectedAt;
-    publish({
-      target: 'ui',
-      type: 'caption',
-      caption: { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs },
-    });
-    if (liveRest) this.publishPreview(liveRest, this.previewSeconds - durationSeconds, detectedAt);
+    const caption = { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs };
+    this.show({ target: 'ui', type: 'caption', caption }, startSeconds);
+    if (liveRest) {
+      this.publishPreview(liveRest, this.previewSeconds - durationSeconds, detectedAt, startSeconds + durationSeconds);
+    }
   }
 
   private async preview(heard: SpeechSegment, signal: AbortSignal): Promise<void> {
@@ -243,15 +263,16 @@ class Session {
     this.previewSpeaker = speaker;
     if (judge(result, segment.durationSeconds) !== 'confident') return;
     if (losesWords(result.text, this.previewText)) return;
-    this.publishPreview(result.text, segment.durationSeconds, segment.detectedAt);
+    this.publishPreview(result.text, segment.durationSeconds, segment.detectedAt, segment.startSeconds);
   }
 
-  private publishPreview(text: string, seconds: number, heardAt: number): void {
+  private publishPreview(text: string, seconds: number, heardAt: number, startSeconds: number): void {
     const stableLength = sharedPrefixLength(text, this.previewText);
     this.previewText = text;
     this.previewSeconds = seconds;
     const latencyMs = epochNow() - heardAt;
-    publish({ target: 'ui', type: 'preview', preview: { text, stableLength, speaker: this.previewSpeaker, latencyMs } });
+    const preview = { text, stableLength, speaker: this.previewSpeaker, latencyMs };
+    this.show({ target: 'ui', type: 'preview', preview }, startSeconds);
   }
 
   private fail(error: unknown): void {
@@ -273,6 +294,7 @@ async function stop(): Promise<void> {
 
 async function run(command: EngineCommand): Promise<void> {
   if (command.type === 'redetect') return session?.redetect();
+  if (command.type === 'sound-delay') return session?.delaySound(command.state);
   if (command.type !== 'start' && command.type !== 'stop') return session?.hearAhead(command);
   await stop();
   if (command.type === 'start') session = await Session.open(command.streamId, command.settings, command.tabId);
