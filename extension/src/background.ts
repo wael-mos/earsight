@@ -1,3 +1,4 @@
+import { AHEAD_SCRIPT_ID, aheadScript, coveredSites } from './ahead-sites.ts';
 import { loadState, nextState, saveState, STOPPED } from './engine-state.ts';
 import {
   describeError,
@@ -92,6 +93,26 @@ chrome.runtime.onMessage.addListener((message: Message, _sender, reply: (reply: 
   );
   return true;
 });
+
+/** Reads the sound ahead on every site the user allowed, from its next page on. */
+async function readAheadOnAllowedSites(): Promise<void> {
+  const { origins = [] } = await chrome.permissions.getAll();
+  const script = aheadScript(origins, coveredSites());
+  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [AHEAD_SCRIPT_ID] });
+  if (!script) {
+    if (registered.length > 0) await chrome.scripting.unregisterContentScripts({ ids: [AHEAD_SCRIPT_ID] });
+  } else if (registered.length > 0) {
+    await chrome.scripting.updateContentScripts([script]);
+  } else {
+    await chrome.scripting.registerContentScripts([script]);
+  }
+}
+
+const syncAheadSites = () =>
+  void readAheadOnAllowedSites().catch((error: unknown) => console.error('Reading ahead could not be set up', error));
+chrome.runtime.onInstalled.addListener(syncAheadSites);
+chrome.permissions.onAdded.addListener(syncAheadSites);
+chrome.permissions.onRemoved.addListener(syncAheadSites);
 
 chrome.commands.onCommand.addListener((command, tab) => {
   if (command !== 'toggle-captions' || tab?.id === undefined) return;

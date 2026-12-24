@@ -68,6 +68,18 @@ source.addEventListener('sourceopen', () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
+// The same three times as fragmented MP4 with AAC in an audio element, the way music sites and hls.js or dash.js play.
+const AHEAD_MP4_PAGE = `<!doctype html><title>ahead mp4</title><audio id="clip"></audio><script type="module">
+const source = new MediaSource();
+source.addEventListener('sourceopen', async () => {
+  const buffer = source.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const bytes = await (await fetch('/clip.m4a')).arrayBuffer();
+  buffer.addEventListener('updateend', () => source.endOfStream(), { once: true });
+  buffer.appendBuffer(bytes);
+});
+clip.src = URL.createObjectURL(source);
+</script>`;
+
 interface EngineEvent {
   type: string;
   at: number;
@@ -78,6 +90,13 @@ interface EngineEvent {
 }
 
 const clip = await readFile(CLIP);
+const clipMp4 = await readFile(join(import.meta.dirname, 'fixtures/speech-fr.m4a'));
+const PAGES: Record<string, [string, string | Buffer]> = {
+  '/clip.wav': ['audio/wav', clip],
+  '/clip.m4a': ['audio/mp4', clipMp4],
+  '/ahead': ['text/html', AHEAD_PAGE],
+  '/ahead-mp4': ['text/html', AHEAD_MP4_PAGE],
+};
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
   const model = /^\/(.+?\/.+?)\/resolve\/\w+\/(.+)$/.exec(request.url ?? '');
@@ -89,8 +108,9 @@ const server = createServer(async (request, response) => {
     createReadStream(file).pipe(response);
     return;
   }
-  response.setHeader('Content-Type', request.url === '/clip.wav' ? 'audio/wav' : 'text/html');
-  response.end(request.url === '/clip.wav' ? clip : request.url === '/ahead' ? AHEAD_PAGE : PAGE);
+  const [type, body] = PAGES[request.url ?? ''] ?? ['text/html', PAGE];
+  response.setHeader('Content-Type', type);
+  response.end(body);
 });
 await new Promise<void>((resolve) => server.listen(PORT, '127.0.0.1', resolve));
 
@@ -102,6 +122,8 @@ const flags = () => [
 ];
 const browserName = process.argv[2] ?? 'chrome';
 let browser = await launchChromium(browserName, flags, undefined, { sound: true });
+/** Reloading the extension right after a stop can leave the old offscreen document half closed, and start then hangs. */
+let loadedIn: typeof browser | undefined;
 
 async function openPage(url: string) {
   const targetId = await browser.openWindow(url);
@@ -132,7 +154,10 @@ async function openPage(url: string) {
 const OVERLAY_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('.panel')?.textContent).join('')`;
 
 async function startCaptions(path = '/') {
-  await browser.send('Extensions.loadUnpacked', { path: EXTENSION });
+  if (loadedIn !== browser) {
+    await browser.send('Extensions.loadUnpacked', { path: EXTENSION });
+    loadedIn = browser;
+  }
   const address = `http://127.0.0.1:${PORT}${path}`;
   const page = await openPage(address);
   const popup = await openPage(`chrome-extension://${id}/popup.html`);
@@ -146,6 +171,7 @@ async function startCaptions(path = '/') {
   })()`);
   if (!reply.ok) throw new Error(`start failed: ${reply.message}`);
   await popup(`new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error('captions did not start: ' + JSON.stringify(events.map((m) => m.type)))), 120000);
     const check = (m) => {
       if (m.type === 'listening') resolve(true);
       if (m.type === 'error') reject(new Error(m.message));
@@ -157,8 +183,8 @@ async function startCaptions(path = '/') {
 }
 
 /** Sound that is already downloaded has to be captioned before it is heard, and shown when the video gets there. */
-async function checkAhead() {
-  const { page, popup } = await startCaptions('/ahead');
+async function checkAhead(path: string) {
+  const { page, popup } = await startCaptions(path);
   const read = () => popup<EngineEvent[]>('events');
   const upcoming = async () => (await read()).filter(({ type }) => type === 'upcoming');
   const deadline = Date.now() + 30_000;
@@ -182,7 +208,17 @@ async function checkAhead() {
   if (!skipped.includes(later.event!.caption!.text)) throw new Error(`nothing was shown after a skip: ${skipped}`);
   const live = (await read()).filter(({ type }) => type === 'caption' || type === 'preview' || type === 'error');
   if (live.length > 0) throw new Error(`the sound was also captioned live: ${JSON.stringify(live).slice(0, 400)}`);
-  console.log(`AHEAD OK: ${lines.length} lines before playing, shown in time, also after a skip`);
+  console.log(`AHEAD OK (${path}): ${lines.length} lines before playing, shown in time, also after a skip`);
+  await stopCaptions(popup);
+}
+
+/** As the popup and the shortcut do: a start while captions run would drop the new tab's first events. */
+function stopCaptions(popup: Awaited<ReturnType<typeof startCaptions>>['popup']) {
+  return popup(`new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error('captions did not stop')), 30000);
+    chrome.runtime.onMessage.addListener((m) => { if (m.type === 'stopped' || m.type === 'error') resolve(true); });
+    chrome.runtime.sendMessage({ target: 'background', type: 'stop' });
+  })`);
 }
 
 try {
@@ -240,10 +276,12 @@ try {
   browser = await launchChromium(browserName, flags, browser.profile, { sound: true });
   const requestsBefore = modelRequests;
   const restartedAt = Date.now();
-  await startCaptions();
+  const { popup: restarted } = await startCaptions();
   if (modelRequests !== requestsBefore) throw new Error('the model was downloaded again after a restart');
   console.log(`E2E OK: ready ${Date.now() - restartedAt} ms after a browser restart, nothing downloaded`);
-  await checkAhead();
+  await stopCaptions(restarted);
+  await checkAhead('/ahead');
+  await checkAhead('/ahead-mp4');
 } finally {
   await browser.quit();
   await browser.deleteProfile();

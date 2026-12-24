@@ -1,14 +1,26 @@
-// Runs among the page's own scripts on YouTube, before them. Notes the sound the player downloads, so that it can be
-// captioned before it is heard. The player must never notice, whatever happens here.
+// Runs among the page's own scripts, before them, on YouTube and on sites the user allowed. Notes the sound the player
+// downloads, so that it can be captioned before it is heard. The player must never notice, whatever happens here.
+import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
-const READABLE = /^audio\/webm\b.*\bopus\b/;
 const MAX_KEPT_BYTES = 16 * 1024 * 1024;
+
+interface Parser {
+  push(bytes: Uint8Array): SoundPiece[];
+  abort(): void;
+}
+
+/** Sound alone in its buffer, in a format that can be cut into pieces. A buffer with the picture too is left alone. */
+function parserFor(type: string): Parser | undefined {
+  if (/^audio\/webm\b.*\bopus\b/.test(type)) return new WebmSound();
+  if (/^audio\/mp4\b.*\bmp4a\b/.test(type)) return new Mp4Sound();
+  return undefined;
+}
 
 export type ReaderMessage = { earsight: 'sound'; stream: string; piece: SoundPiece } | { earsight: 'end'; stream: string };
 
 const urls = new WeakMap<MediaSource, string>();
-const sounds = new WeakMap<SourceBuffer, { stream: string; webm: WebmSound }>();
+const sounds = new WeakMap<SourceBuffer, { stream: string; parser: Parser }>();
 
 /** Messages from before captions were turned on. The oldest go first when there are too many. */
 let kept: ReaderMessage[] | undefined = [];
@@ -30,7 +42,7 @@ document.addEventListener('earsight-listen', () => {
 });
 
 /** Runs after the player's own call, which has then succeeded. */
-function note(buffer: SourceBuffer, action: (sound: { stream: string; webm: WebmSound }) => void): void {
+function note(buffer: SourceBuffer, action: (sound: { stream: string; parser: Parser }) => void): void {
   const sound = sounds.get(buffer);
   if (!sound) return;
   try {
@@ -52,7 +64,8 @@ const { addSourceBuffer, endOfStream } = MediaSource.prototype;
 MediaSource.prototype.addSourceBuffer = function (type) {
   const buffer = addSourceBuffer.call(this, type);
   const stream = urls.get(this);
-  if (stream && READABLE.test(type)) sounds.set(buffer, { stream, webm: new WebmSound() });
+  const parser = parserFor(type);
+  if (stream && parser) sounds.set(buffer, { stream, parser });
   return buffer;
 };
 MediaSource.prototype.endOfStream = function (...reason) {
@@ -64,12 +77,12 @@ MediaSource.prototype.endOfStream = function (...reason) {
 const { appendBuffer, abort, changeType } = SourceBuffer.prototype;
 SourceBuffer.prototype.appendBuffer = function (data) {
   appendBuffer.call(this, data);
-  note(this, ({ stream, webm }) => {
+  note(this, ({ stream, parser }) => {
     const bytes = ArrayBuffer.isView(data)
       ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
       : new Uint8Array(data);
     const { timestampOffset } = this;
-    for (const piece of webm.push(bytes)) {
+    for (const piece of parser.push(bytes)) {
       const startSeconds = piece.startSeconds + timestampOffset;
       const endSeconds = piece.endSeconds + timestampOffset;
       tell({ earsight: 'sound', stream, piece: { ...piece, startSeconds, endSeconds } });
@@ -78,9 +91,12 @@ SourceBuffer.prototype.appendBuffer = function (data) {
 };
 SourceBuffer.prototype.abort = function () {
   abort.call(this);
-  note(this, ({ webm }) => webm.abort());
+  note(this, ({ parser }) => parser.abort());
 };
 SourceBuffer.prototype.changeType = function (type) {
   changeType.call(this, type);
-  if (!READABLE.test(type)) sounds.delete(this);
+  const sound = sounds.get(this);
+  const parser = parserFor(type);
+  if (sound && parser) sounds.set(this, { stream: sound.stream, parser });
+  else sounds.delete(this);
 };

@@ -1,3 +1,4 @@
+import { coveredSites, siteToAsk } from './ahead-sites.ts';
 import { loadState, type EngineState } from './engine-state.ts';
 import { LANGUAGES } from './languages.ts';
 import { describeError, type BackgroundCommand, type Reply } from './messages.ts';
@@ -86,12 +87,32 @@ language.append(new Option('Automatic', 'auto'), ...listed.map(([code, name]) =>
 const modelNames = Object.keys(MODELS) as ModelName[];
 model.append(...modelNames.map((name) => new Option(`${MODELS[name].label} (${gigabytes(name).toFixed(1)} GB)`, name)));
 
+const ASKED = 'aheadAsked';
+
+/** A site is asked about once, when captions start there. Reading ahead begins with its next page. */
+async function readAheadQuestion(tab: chrome.tabs.Tab | undefined): Promise<{ site: string; asked: string[] } | undefined> {
+  const site = siteToAsk(tab?.url, coveredSites());
+  if (!site || (await chrome.permissions.contains({ origins: [site] }))) return undefined;
+  const asked = ((await chrome.storage.local.get(ASKED))[ASKED] as string[] | undefined) ?? [];
+  return asked.includes(site) ? undefined : { site, asked };
+}
+
+const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+const question = await readAheadQuestion(tab);
+
 toggle.onclick = async () => {
   toggle.disabled = true;
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (state.phase !== 'stopped') await tell({ target: 'background', type: 'stop' });
-    else await tell({ target: 'background', type: 'start', tabId: tab!.id! });
+    else {
+      // Sent first, because the browser's question can close this popup. Asked during the click, as it must be.
+      const starting = tell({ target: 'background', type: 'start', tabId: tab!.id! });
+      if (question) {
+        void chrome.storage.local.set({ [ASKED]: [...question.asked, question.site] });
+        void chrome.permissions.request({ origins: [question.site] }).catch(() => undefined);
+      }
+      await starting;
+    }
   } catch (error) {
     showProblem(error);
   } finally {

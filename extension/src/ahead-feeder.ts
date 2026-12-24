@@ -23,9 +23,9 @@ const isReaderMessage = (data: unknown): data is ReaderMessage =>
 /** Hands the sound that the player has downloaded to the engine, and shows its captions when the video gets there. */
 export class AheadFeeder {
   private readonly streams = new Map<string, Stream>();
-  private readonly tracks = new WeakMap<HTMLVideoElement, TextTrack>();
+  private readonly tracks = new WeakMap<HTMLMediaElement, TextTrack>();
   private running = false;
-  private current: { stream: Stream; video: HTMLVideoElement } | undefined;
+  private current: { stream: Stream; video: HTMLMediaElement } | undefined;
   private feeding = false;
   private endSent = false;
 
@@ -96,7 +96,8 @@ export class AheadFeeder {
 
   private feed(): void {
     if (!this.running) return;
-    const video = [...document.querySelectorAll('video')].find(
+    // Music sites play their sound in an audio element.
+    const video = [...document.querySelectorAll<HTMLMediaElement>('video, audio')].find(
       ({ muted, currentSrc }) => !muted && this.streams.has(currentSrc),
     );
     if (!video) {
@@ -144,7 +145,7 @@ export class AheadFeeder {
     this.send({ target: 'engine', type: 'ahead-pause' });
   }
 
-  private enter(stream: Stream, video: HTMLVideoElement): void {
+  private enter(stream: Stream, video: HTMLMediaElement): void {
     this.leave();
     this.current = { stream, video };
     this.endSent = false;
@@ -162,7 +163,7 @@ export class AheadFeeder {
   }
 
   /** The browser itself then tells when a caption is due, also after a pause, a skip or a change of speed. */
-  private trackOf(video: HTMLVideoElement): TextTrack {
+  private trackOf(video: HTMLMediaElement): TextTrack {
     let track = this.tracks.get(video);
     if (!track) {
       track = video.addTextTrack('metadata', 'Earsight');

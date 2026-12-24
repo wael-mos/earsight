@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { AheadPlan } from './ahead-plan.ts';
+import { aheadScript, siteToAsk } from './ahead-sites.ts';
+import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
 const element = (id: number[], data: number[]) => [...id, 0x40 | (data.length >> 8), data.length & 255, ...data];
@@ -40,6 +42,83 @@ describe('WebmSound', () => {
     webm.push(Uint8Array.from(file.slice(0, file.length - 4)));
     webm.abort();
     expect(webm.push(Uint8Array.from(cluster(9000, 0)))[0]!.startSeconds).toBe(9);
+  });
+});
+
+const u32 = (value: number) => [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255];
+const box = (type: string, ...data: number[]) => [...u32(data.length + 8), ...[...type].map((c) => c.charCodeAt(0)), ...data];
+const full = (type: string, version: number, flags: number, ...data: number[]) =>
+  box(type, version, (flags >> 16) & 255, (flags >> 8) & 255, flags & 255, ...data);
+const moov = (timescale: number, defaultDuration: number) =>
+  box(
+    'moov',
+    ...box('trak', ...box('mdia', ...full('mdhd', 0, 0, ...u32(0), ...u32(0), ...u32(timescale), ...u32(0)))),
+    ...box('mvex', ...full('trex', 0, 0, ...u32(1), ...u32(1), ...u32(defaultDuration), ...u32(0), ...u32(0))),
+  );
+const fragment = (start: number[], durations: number[] | number, version = 0) => {
+  const perSample = Array.isArray(durations);
+  const samples = perSample ? durations.length : 2;
+  const tfhd = perSample ? full('tfhd', 0, 0, ...u32(1)) : full('tfhd', 0, 0x8, ...u32(1), ...u32(durations));
+  const trun = full('trun', 0, perSample ? 0x101 : 0x1, ...u32(samples), ...u32(0), ...(perSample ? durations.flatMap(u32) : []));
+  return [...box('moof', ...box('traf', ...tfhd, ...full('tfdt', version, 0, ...start), ...trun)), ...box('mdat', 7, 7)];
+};
+const FTYP = box('ftyp', ...[...'iso6'].map((c) => c.charCodeAt(0)), ...u32(0));
+
+describe('Mp4Sound', () => {
+  const file = [...FTYP, ...moov(48000, 0), ...fragment(u32(0), [1024, 1024]), ...fragment(u32(48000), [1024, 2048])];
+
+  test('finds the same pieces however the file arrives', () => {
+    for (const size of [1, 13, file.length]) {
+      const mp4 = new Mp4Sound();
+      const pieces: SoundPiece[] = [];
+      for (let at = 0; at < file.length; at += size) pieces.push(...mp4.push(Uint8Array.from(file.slice(at, at + size))));
+      expect(pieces.map(({ startSeconds }) => startSeconds)).toEqual([0, 1]);
+      expect(pieces[1]!.endSeconds).toBeCloseTo(1 + 3072 / 48000);
+      expect([...pieces[1]!.init]).toEqual([...FTYP, ...moov(48000, 0)]);
+      expect([...pieces[1]!.bytes]).toEqual(fragment(u32(48000), [1024, 2048]));
+    }
+  });
+
+  test('reads 64-bit starts and default durations from the fragment or the header', () => {
+    const fromFragment = new Mp4Sound().push(Uint8Array.from([...FTYP, ...moov(1000, 0), ...fragment([0, 0, 0, 1, 0, 0, 0, 0], 20, 1)]));
+    expect(fromFragment[0]!.startSeconds).toBe(2 ** 32 / 1000);
+    expect(fromFragment[0]!.endSeconds - fromFragment[0]!.startSeconds).toBeCloseTo(0.04);
+    const trun = full('trun', 0, 0x1, ...u32(3), ...u32(0));
+    const moof = box('moof', ...box('traf', ...full('tfhd', 0, 0, ...u32(1)), ...full('tfdt', 0, 0, ...u32(500)), ...trun));
+    const fromHeader = new Mp4Sound().push(Uint8Array.from([...FTYP, ...moov(1000, 10), ...moof, ...box('mdat', 1)]));
+    expect([fromHeader[0]!.startSeconds, fromHeader[0]!.endSeconds]).toEqual([0.5, 0.53]);
+  });
+
+  test('carries on after an unfinished piece was aborted', () => {
+    const mp4 = new Mp4Sound();
+    mp4.push(Uint8Array.from(file.slice(0, file.length - 3)));
+    mp4.abort();
+    expect(mp4.push(Uint8Array.from(fragment(u32(96000), [1024])))[0]!.startSeconds).toBe(2);
+  });
+
+  test('refuses a fragment that comes before its header', () => {
+    expect(() => new Mp4Sound().push(Uint8Array.from(fragment(u32(0), [1024])))).toThrow();
+  });
+});
+
+describe('ahead sites', () => {
+  const covered = ['https://www.youtube.com/*', 'https://music.youtube.com/*'];
+
+  test('asks about web pages, but not about sites that are read ahead anyway', () => {
+    expect(siteToAsk('https://soundcloud.com/artist/track?in=x', covered)).toBe('https://soundcloud.com/*');
+    expect(siteToAsk('http://127.0.0.1:8080/page', covered)).toBe('http://127.0.0.1/*');
+    expect(siteToAsk('https://www.youtube.com/watch?v=x', covered)).toBeUndefined();
+    expect(siteToAsk('chrome://extensions/', covered)).toBeUndefined();
+    expect(siteToAsk(undefined, covered)).toBeUndefined();
+  });
+
+  test('reads ahead on allowed sites, never twice where the manifest already does', () => {
+    expect(aheadScript([], covered)).toBeUndefined();
+    expect(aheadScript(['chrome://favicon/*'], covered)).toBeUndefined();
+    const script = aheadScript(['https://soundcloud.com/*', 'https://*/*'], covered)!;
+    expect(script.matches).toEqual(['https://soundcloud.com/*', 'https://*/*']);
+    expect(script.excludeMatches).toEqual(covered);
+    expect([script.world, script.runAt]).toEqual(['MAIN', 'document_start']);
   });
 });
 
