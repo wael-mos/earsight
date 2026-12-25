@@ -130,11 +130,11 @@ class Session {
     else publish(event);
   }
 
-  /** The sound follows the page's protected player: late while it plays, waiting while it pauses, emptied by a skip. */
-  delaySound(state: SoundDelay): void {
+  /** The sound follows the page's protected player: behind it while it plays, waiting while it pauses, emptied by a skip. */
+  delaySound(state: SoundDelay, fast: boolean, at: number): void {
     if (state === 'off' || state === 'seeking') this.held.clear();
     this.delayed = state !== 'off';
-    this.capture.delay(state);
+    this.capture.delay(state, fast, at);
   }
 
   /** The capture ID expires within seconds, so the tab is captured before any model is downloaded. */
@@ -317,7 +317,7 @@ async function stop(): Promise<void> {
 
 async function run(command: EngineCommand): Promise<void> {
   if (command.type === 'redetect') return session?.redetect();
-  if (command.type === 'sound-delay') return session?.delaySound(command.state);
+  if (command.type === 'sound-delay') return session?.delaySound(command.state, command.fast, command.at);
   if (command.type !== 'start' && command.type !== 'stop') return session?.hearAhead(command);
   await stop();
   if (command.type === 'start') session = await Session.open(command.streamId, command.settings, command.tabId);

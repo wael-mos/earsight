@@ -38,6 +38,18 @@ async function tellEngine(command: EngineCommand): Promise<void> {
   if (!reply.ok) throw new Error(reply.message);
 }
 
+/** Adds the reader to frames that were loaded without it, before Earsight came or before their site was allowed. */
+async function addReader(tabId: number): Promise<void> {
+  const frames = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    world: 'MAIN',
+    func: () => Symbol.for('earsight') in window,
+  });
+  const frameIds = frames.filter(({ result }) => result === false).map(({ frameId }) => frameId);
+  if (frameIds.length === 0) return;
+  await chrome.scripting.executeScript({ target: { tabId, frameIds }, world: 'MAIN', files: ['ahead-reader.js'] });
+}
+
 /** Returns whether the tab shows a page that had no overlay yet. */
 async function showOverlay(tabId: number): Promise<boolean> {
   const [page] = await chrome.scripting.executeScript({
@@ -46,6 +58,8 @@ async function showOverlay(tabId: number): Promise<boolean> {
   });
   // Players are often in frames. Frames the extension may not enter are left out.
   await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] });
+  // Without it, a frame that closed in the meantime for example, the page is still captioned live.
+  await addReader(tabId).catch((error: unknown) => console.warn('This page cannot be read ahead', error));
   return page?.result !== true;
 }
 
@@ -73,7 +87,7 @@ async function start(tabId: number): Promise<void> {
 }
 
 const stop = () => tellEngine({ target: 'engine', type: 'stop' });
-const playOnTime = () => tellEngine({ target: 'engine', type: 'sound-delay', state: 'off' });
+const playOnTime = () => tellEngine({ target: 'engine', type: 'sound-delay', state: 'off', fast: false, at: Date.now() });
 
 async function run(command: BackgroundCommand): Promise<void> {
   try {

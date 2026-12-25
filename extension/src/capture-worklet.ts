@@ -1,4 +1,4 @@
-import { DelayLine, type SoundDelay } from './delay-line.ts';
+import { DelayLine, type DelayChange } from './delay-line.ts';
 
 declare const sampleRate: number;
 declare const currentTime: number;
@@ -8,23 +8,18 @@ declare class AudioWorkletProcessor {
 }
 
 const BATCH_FRAMES = Math.round(sampleRate * 0.032);
+/** How often the playing position is told, as often as captions need it. */
+const REPORT_SECONDS = 0.1;
 
-/** Copies audio to the speech worker in ~32 ms batches. It shares the playback thread, so it does nothing else. */
-class CaptureProcessor extends AudioWorkletProcessor {
+/** Copies audio to the speech worker in ~32 ms batches. */
+class Copier {
   private left = new Float32Array(BATCH_FRAMES);
   private right = new Float32Array(BATCH_FRAMES);
   private filled = 0;
-  private worker: MessagePort | undefined;
 
-  constructor() {
-    super();
-    this.port.onmessage = (event: MessageEvent<MessagePort>) => (this.worker = event.data);
-  }
+  constructor(private readonly worker: MessagePort) {}
 
-  process([input]: Float32Array[][]): boolean {
-    const left = input?.[0];
-    if (!left || !this.worker) return true;
-    const right = input[1] ?? left;
+  copy(left: Float32Array, right: Float32Array): void {
     let read = 0;
     while (read < left.length) {
       const count = Math.min(left.length - read, BATCH_FRAMES - this.filled);
@@ -39,23 +34,31 @@ class CaptureProcessor extends AudioWorkletProcessor {
         this.filled = 0;
       }
     }
-    return true;
   }
 }
 
-registerProcessor('capture', CaptureProcessor);
+/** What the worklet is told: where to copy the sound to, or what the page's protected player does. */
+export type SoundCommand = { listener: MessagePort } | { delay: DelayChange };
 
-/** How often the playing position is told, as often as captions need it. */
-const REPORT_SECONDS = 0.1;
+/** Which second of the copied sound is being played, if any, and how many were copied. */
+export interface SoundReport {
+  playing: number | undefined;
+  heard: number;
+}
 
-/** Plays the captured tab, late when the page plays protected sound, and tells which moment of it is playing. */
-class DelayProcessor extends AudioWorkletProcessor {
-  private readonly line = new DelayLine(sampleRate);
+/** Plays the captured tab and copies it for the recogniser. It is on the playback thread, so it does nothing else. */
+class TabSoundProcessor extends AudioWorkletProcessor {
+  private copier: Copier | undefined;
+  private readonly line = new DelayLine(sampleRate, (left, right) => this.copier?.copy(left, right));
   private reportedAt = -Infinity;
 
   constructor() {
     super();
-    this.port.onmessage = ({ data }: MessageEvent<SoundDelay>) => this.line.set(data);
+    this.port.onmessage = ({ data }: MessageEvent<SoundCommand>) => {
+      if ('delay' in data) return this.line.set(data.delay);
+      this.copier = new Copier(data.listener);
+      this.line.startHearing();
+    };
   }
 
   process([input]: Float32Array[][], [output]: Float32Array[][]): boolean {
@@ -63,13 +66,13 @@ class DelayProcessor extends AudioWorkletProcessor {
     if (!left) return true;
     const right = output[1] ?? left;
     const inLeft = input?.[0] ?? new Float32Array(left.length);
-    const played = this.line.process(inLeft, input?.[1] ?? inLeft, currentTime, left, right);
-    if (played !== undefined && currentTime - this.reportedAt >= REPORT_SECONDS) {
+    const playing = this.line.process(inLeft, input?.[1] ?? inLeft, currentTime, left, right);
+    if (currentTime - this.reportedAt >= REPORT_SECONDS) {
       this.reportedAt = currentTime;
-      this.port.postMessage(played);
+      this.port.postMessage({ playing, heard: this.line.heardSeconds } satisfies SoundReport);
     }
     return true;
   }
 }
 
-registerProcessor('delay', DelayProcessor);
+registerProcessor('tab-sound', TabSoundProcessor);

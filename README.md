@@ -48,14 +48,15 @@ Muting the player also silences what Earsight hears. Lower your speakers instead
 |---|---|
 | YouTube | Just before the words are heard |
 | Other sites you allow, when their player can be read ahead | Just before the words are heard |
+| Protected music, such as Spotify's | About 15 s after play or a skip, just before the words are heard. Until then as below |
 | Everything else, including live streams | About 4 s after the words |
 
-The first time you start captions on another site, Chrome asks whether Earsight may read it. If you allow it, reload the page to get captions ahead.
+The first time you start captions on another site, Chrome asks whether Earsight may read it. If a song was already playing when you started captions, that song is captioned live. Reload the page, or wait for the next song.
 
-Two switches in the popup cover more sites. Both are off at first.
+Two switches in the popup:
 
-- **Read ahead on every site** allows all sites at once. Sites that play plain sound files, such as Audiomack and Bandcamp, need it.
-- **Play protected music 9 s late** is for copy-protected sound, as on Spotify, which cannot be read ahead. Captions then come before the singing, but the sound starts 9 s after play and after each skip. In a protected video the picture is not delayed, so it runs ahead of the sound. This has not been tried on Spotify itself yet.
+- **Read ahead on every site**, off at first, allows all sites at once. Sites that play plain sound files, such as Audiomack and Bandcamp, need it.
+- **Get ahead of protected music**, on at first, is for copy-protected music, as on Spotify, which cannot be read ahead. The site's player runs one and a half times as fast for 18 s after play and after each skip, and Earsight plays its sound to you at normal speed. After that it is 9 s ahead of what you hear, and captions come before the singing. The progress bar on the site is ahead too. Protected video, as on Netflix, stays on time and is captioned live.
 
 ## How well it works
 

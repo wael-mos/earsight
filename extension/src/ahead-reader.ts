@@ -1,5 +1,6 @@
-// Runs among the page's own scripts, before them, on YouTube and on sites the user allowed. Notes the sound the player
-// downloads, so that it can be captioned before it is heard. The player must never notice, whatever happens here.
+// Runs among the page's own scripts. Notes the sound the player downloads, so that it can be captioned before it is
+// heard. The player must never notice, whatever happens here. On YouTube and on sites the user allowed it runs before
+// the page's scripts. Into any other page it comes when captions start, and reads what the player loads from then on.
 import { Mp3Sound } from './mp3-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
@@ -23,10 +24,19 @@ export type ReaderMessage =
   | { earsight: 'sound'; stream: string; piece: SoundPiece }
   | { earsight: 'end'; stream: string }
   /** A plain file the player plays, which the extension reads itself, from the same address. */
-  | { earsight: 'file'; stream: string };
+  | { earsight: 'file'; stream: string }
+  /** The reader has come, perhaps after captions started, and has to be told if they are on. */
+  | { earsight: 'ready' }
+  /** The player goes on with sound whose beginning was loaded before the reader came. */
+  | { earsight: 'missed' };
+
+/** How the service worker knows that the reader is already in a frame. */
+Object.assign(window, { [Symbol.for('earsight')]: true });
 
 const urls = new WeakMap<MediaSource, string>();
 const sounds = new WeakMap<SourceBuffer, { stream: string; parser: Parser }>();
+const buffers = new WeakSet<SourceBuffer>();
+let hasMissed = false;
 
 /** Messages from before captions were turned on. The oldest go first when there are too many. */
 let kept: ReaderMessage[] | undefined = [];
@@ -136,9 +146,43 @@ HTMLMediaElement.prototype.play = function () {
   return playing;
 };
 
+/** What the page set for players that run fast for a moment. It keeps reading that, and gets it back afterwards. */
+const pageRates = new WeakMap<HTMLMediaElement, { rate: number; preservesPitch: boolean }>();
+const playbackRate = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate')!;
+Object.defineProperty(HTMLMediaElement.prototype, 'playbackRate', {
+  ...playbackRate,
+  get(this: HTMLMediaElement) {
+    return pageRates.get(this)?.rate ?? playbackRate.get!.call(this);
+  },
+  set(this: HTMLMediaElement, rate: number) {
+    const page = pageRates.get(this);
+    if (page) page.rate = rate;
+    else playbackRate.set!.call(this, rate);
+  },
+});
+document.addEventListener(
+  'earsight-rate',
+  ({ target, detail }: CustomEventInit<number> & Event) => {
+    if (!(target instanceof HTMLMediaElement)) return;
+    const page = pageRates.get(target);
+    if (detail) {
+      pageRates.set(target, page ?? { rate: target.playbackRate, preservesPitch: target.preservesPitch });
+      // The engine brings the speed back to normal, and with it the pitch.
+      target.preservesPitch = false;
+      playbackRate.set!.call(target, detail);
+    } else if (page) {
+      pageRates.delete(target);
+      playbackRate.set!.call(target, page.rate);
+      target.preservesPitch = page.preservesPitch;
+    }
+  },
+  { capture: true },
+);
+
 const { addSourceBuffer, endOfStream } = MediaSource.prototype;
 MediaSource.prototype.addSourceBuffer = function (type) {
   const buffer = addSourceBuffer.call(this, type);
+  buffers.add(buffer);
   const stream = urls.get(this);
   const parser = parserFor(type);
   if (stream && parser) sounds.set(buffer, { stream, parser });
@@ -153,6 +197,10 @@ MediaSource.prototype.endOfStream = function (...reason) {
 const { appendBuffer, abort, changeType } = SourceBuffer.prototype;
 SourceBuffer.prototype.appendBuffer = function (data) {
   appendBuffer.call(this, data);
+  if (!hasMissed && !buffers.has(this)) {
+    hasMissed = true;
+    tell({ earsight: 'missed' });
+  }
   note(this, ({ stream, parser }) => {
     const bytes = ArrayBuffer.isView(data)
       ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
@@ -176,3 +224,6 @@ SourceBuffer.prototype.changeType = function (type) {
   if (sound && parser) sounds.set(this, { stream: sound.stream, parser });
   else sounds.delete(this);
 };
+
+for (const media of document.querySelectorAll<HTMLMediaElement>('video, audio')) follow(media);
+post({ earsight: 'ready' });

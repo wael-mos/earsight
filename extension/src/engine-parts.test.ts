@@ -2,11 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { transcribeWith } from './caption-models.ts';
 import { pageStarts } from './caption-pages.ts';
 import { deservesRetry, judge, losesWords, nextHint, repeatsItself, wordsAfter } from './caption-quality.ts';
-import { DelayLine } from './delay-line.ts';
+import { DelayLine, type SoundDelay } from './delay-line.ts';
 import { DelayedCaptions } from './delayed-captions.ts';
 import { createDetokenizer, createPieceDetokenizer } from './detokenizer.ts';
 import { EarlierPhrases } from './earlier-phrases.ts';
 import { nextState, STOPPED } from './engine-state.ts';
+import { FAST_SECONDS, HeadStart } from './head-start.ts';
 import { LanguageLock } from './language-lock.ts';
 import type { VoiceTurn } from './messages.ts';
 import { modelsFor } from './models.ts';
@@ -424,57 +425,165 @@ test('piece detokenizer restores spaces and lone bytes and drops special tokens'
 });
 
 describe('DelayLine', () => {
-  // 1,280 frames a second, so 0.5 s is five blocks of 128.
-  const block = (value: number) => new Float32Array(128).fill(value);
-  const run = (line: DelayLine, value: number, time = value) => {
-    const [left, right] = [new Float32Array(128), new Float32Array(128)];
-    const played = line.process(block(value), block(-value), time, left, right);
-    return { played, left: left[0], right: right[0] };
+  const RATE = 48_000;
+  const song = (position: number) => Math.sin((2 * Math.PI * 440 * position) / RATE);
+  /** A tab whose player goes through a song at the speed given, 0 while it is paused. The line holds a second. */
+  const openTab = () => {
+    let time = 0;
+    let position = 0;
+    const heard = { frames: 0 };
+    const line = new DelayLine(RATE, (left) => void (heard.frames += left.length), 1);
+    const run = (seconds: number, speed: number) => {
+      const played: number[] = [];
+      const places: number[] = [];
+      for (let block = Math.round((seconds * RATE) / 128); block > 0; block--) {
+        const sound = Float32Array.from({ length: 128 }, () => (speed === 0 ? 0 : song((position += speed) - speed)));
+        const out = new Float32Array(128);
+        const place = line.process(sound, sound, time, out, new Float32Array(128));
+        time += 128 / RATE;
+        if (place === undefined) continue;
+        played.push(...out);
+        places.push(place);
+      }
+      return { played, places };
+    };
+    const set = (state: SoundDelay, fast = false) => line.set({ state, fast, from: time });
+    return { run, set, heard, skipTo: (seconds: number) => (position = seconds * RATE) };
   };
+  /** How far the sound is from the song played at normal speed from this second on. */
+  const errorFrom = (seconds: number, played: number[]) =>
+    played.reduce((worst, sample, i) => Math.max(worst, Math.abs(sample - song(seconds * RATE + i))), 0);
 
-  test('plays on time until the player is protected, then the delay later', () => {
-    const line = new DelayLine(1280, 0.5);
-    expect(run(line, 1)).toEqual({ played: 1, left: 1, right: -1 });
-    line.set('playing');
-    for (let n = 2; n <= 6; n++) expect(run(line, n)).toEqual({ played: undefined, left: 0, right: 0 });
-    expect(run(line, 7)).toEqual({ played: 2, left: 2, right: -2 });
+  test('plays the tab on time until its player is protected', () => {
+    const { played, places } = openTab().run(0.1, 1);
+    expect(places[0]).toBe(0);
+    expect(errorFrom(0, played)).toBeLessThan(1e-6);
   });
 
-  test('waits while the player pauses, and starts again empty after a skip', () => {
-    const line = new DelayLine(1280, 0.5);
-    line.set('playing');
-    for (let n = 1; n <= 5; n++) run(line, n);
-    line.set('paused');
-    expect(run(line, 0, 6)).toEqual({ played: undefined, left: 0, right: 0 });
-    line.set('playing');
-    expect(run(line, 7).played).toBe(1);
-    line.set('seeking');
-    for (let n = 8; n <= 12; n++) expect(run(line, n).played).toBeUndefined();
-    expect(run(line, 13).played).toBe(8);
+  test('gets ahead of a fast player without silence, and what is heard has normal speed', () => {
+    const tab = openTab();
+    tab.set('playing', true);
+    const fast = tab.run(2, 1.5);
+    tab.set('playing');
+    const normal = tab.run(1, 1);
+    const played = [...fast.played, ...normal.played];
+    expect(played.length / RATE).toBeGreaterThan(2.7);
+    // Going back to normal moves the song by less than one sample, which is 0.06 of this tone.
+    expect(errorFrom(0, played)).toBeLessThan(0.06);
+    // One second gained in two, and the quarter of a second it starts with, which a fast player brings sooner.
+    expect(tab.heard.frames / RATE - normal.places.at(-1)!).toBeCloseTo(1 + 0.25 / 1.5, 1);
+  });
+
+  test('gets ahead by silence when the player cannot run fast', () => {
+    const tab = openTab();
+    tab.set('playing');
+    expect(tab.run(0.99, 1).played).toEqual([]);
+    expect(errorFrom(0, tab.run(1, 1).played)).toBeLessThan(1e-6);
+  });
+
+  test('waits while the player pauses, and then goes on without a hole', () => {
+    const tab = openTab();
+    tab.set('playing', true);
+    const { played } = tab.run(1.5, 1.5);
+    tab.set('paused', true);
+    expect(tab.run(0.5, 0).played).toEqual([]);
+    tab.set('playing', true);
+    played.push(...tab.run(1, 1.5).played);
+    expect(played.length / RATE).toBeGreaterThan(2.2);
+    expect(errorFrom(0, played)).toBeLessThan(0.06);
+  });
+
+  test('starts again at once after a skip, also when another song loads first', () => {
+    const tab = openTab();
+    tab.set('playing', true);
+    tab.run(1, 1.5);
+    tab.set('seeking', true);
+    tab.skipTo(30);
+    const skipped = tab.run(0.5, 1.5).played;
+    expect(skipped.length / RATE).toBeGreaterThan(0.2);
+    expect(errorFrom(30, skipped)).toBeLessThan(0.01);
+    tab.set('seeking');
+    tab.set('paused');
+    tab.run(0.3, 0);
+    tab.set('playing', true);
+    tab.skipTo(60);
+    const next = tab.run(0.5, 1.5).played;
+    expect(next.length / RATE).toBeGreaterThan(0.2);
+    expect(errorFrom(60, next)).toBeLessThan(0.01);
   });
 
   test('plays other sound on time when it keeps coming while the player is paused', () => {
-    const line = new DelayLine(1280, 0.5);
-    line.set('playing');
-    for (let n = 1; n <= 5; n++) run(line, n);
-    line.set('paused');
-    for (let n = 6; n <= 9; n++) expect(run(line, n)).toEqual({ played: undefined, left: 0, right: 0 });
-    for (let n = 10; n <= 12; n++) expect(run(line, n)).toEqual({ played: n, left: n, right: -n });
-    line.set('playing');
-    for (let n = 13; n <= 17; n++) expect(run(line, n).played).toBeUndefined();
-    expect(run(line, 18).played).toBe(13);
+    const tab = openTab();
+    tab.set('playing', true);
+    tab.run(1, 1.5);
+    tab.set('paused');
+    expect(tab.run(0.49, 1).played).toEqual([]);
+    expect(tab.run(0.5, 1).played.length / RATE).toBeGreaterThan(0.45);
   });
 
   test('keeps waiting when only short sounds come while the player is paused', () => {
-    const line = new DelayLine(1280, 0.5);
-    line.set('playing');
-    for (let n = 1; n <= 5; n++) run(line, n);
-    line.set('paused');
-    for (const value of [1, 1, 1, 1, 0, 1, 1, 1, 1, 0]) {
-      expect(run(line, value)).toEqual({ played: undefined, left: 0, right: 0 });
+    const tab = openTab();
+    tab.set('playing', true);
+    const { played } = tab.run(1, 1.5);
+    tab.set('paused');
+    for (const speed of [1, 0, 1, 0]) expect(tab.run(0.3, speed).played).toEqual([]);
+    tab.set('playing', true);
+    played.push(...tab.run(0.2, 1.5).played);
+    expect(errorFrom(0, played)).toBeLessThan(0.01);
+  });
+});
+
+describe('HeadStart', () => {
+  /** The page script answers by changing the speed, unless it is missing. */
+  const openPlayer = (playbackRate = 1, answers = true) => {
+    const player = {
+      currentTime: 100,
+      playbackRate,
+      dispatchEvent: (event: Event) => {
+        if (answers) player.playbackRate = (event as CustomEvent<number | undefined>).detail || 1;
+        return true;
+      },
+    };
+    return player;
+  };
+
+  test('lets the player run fast until it is ahead, and then gives its speed back for good', () => {
+    const [headStart, player] = [new HeadStart(), openPlayer()];
+    headStart.run(player);
+    expect(headStart.isFast(player)).toBe(true);
+    player.currentTime += FAST_SECONDS - 1;
+    expect(headStart.isDone(player)).toBe(false);
+    player.currentTime += 1;
+    expect(headStart.isDone(player)).toBe(true);
+    expect(player.playbackRate).toBe(1);
+    headStart.run(player);
+    expect(player.playbackRate).toBe(1);
+  });
+
+  test('keeps what it gained over a pause and another song, and starts again after a skip', () => {
+    const [headStart, player] = [new HeadStart(), openPlayer()];
+    headStart.run(player);
+    player.currentTime += FAST_SECONDS - 5;
+    headStart.stop();
+    expect(player.playbackRate).toBe(1);
+    player.currentTime = 0;
+    headStart.run(player);
+    player.currentTime = 5;
+    expect(headStart.isDone(player)).toBe(true);
+    headStart.reset();
+    headStart.run(player);
+    expect(headStart.isFast(player)).toBe(true);
+    expect(headStart.isDone(player)).toBe(false);
+  });
+
+  test('leaves a player alone that has a speed of its own or no page script', () => {
+    for (const player of [openPlayer(1.25), openPlayer(1, false)]) {
+      const own = player.playbackRate;
+      const headStart = new HeadStart();
+      headStart.run(player);
+      expect(headStart.isFast(player)).toBe(false);
+      expect(player.playbackRate).toBe(own);
     }
-    line.set('playing');
-    expect(run(line, 6)).toEqual({ played: 1, left: 1, right: -1 });
   });
 });
 

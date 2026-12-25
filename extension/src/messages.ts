@@ -10,8 +10,11 @@ export interface EngineSettings {
 export type EngineCommand =
   | { target: 'engine'; type: 'start'; streamId: string; tabId: number; settings: EngineSettings }
   | AheadCommand
-  /** The page's player plays sound protected by DRM, which cannot be read ahead, so it is played late instead. */
-  | { target: 'engine'; type: 'sound-delay'; state: SoundDelay }
+  /**
+   * The page's player plays music protected by DRM, which cannot be read ahead. It runs fast until it is ahead of what
+   * is heard. `at` is when the player changed, in epoch milliseconds.
+   */
+  | { target: 'engine'; type: 'sound-delay'; state: SoundDelay; fast: boolean; at: number }
   | { target: 'engine'; type: 'redetect' }
   | { target: 'engine'; type: 'stop' };
 

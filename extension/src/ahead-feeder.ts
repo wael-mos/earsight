@@ -51,7 +51,8 @@ export class AheadFeeder {
   /** Addresses of plain files that can be read, also when their stream was dropped. */
   private readonly files = new Set<string>();
   private readonly tracks = new WeakMap<HTMLMediaElement, TextTrack>();
-  private running = false;
+  /** Whether captions are on in this page. */
+  running = false;
   private current: { name: string; stream: Stream; video: HTMLMediaElement } | undefined;
   /** The stream whose sound the engine was given and goes on with. */
   private fed: string | undefined;
@@ -64,6 +65,8 @@ export class AheadFeeder {
     private readonly show: (event: Upcoming['event'], seconds: number) => void,
     /** Reads a part of a plain sound file from its address. */
     private readonly readRange: (url: string, start: number, length: number) => Promise<FilePart>,
+    /** The player's present sound began before it could be read. */
+    private readonly onMissed: () => void,
   ) {
     window.addEventListener('message', ({ source, data }: MessageEvent<unknown>) => {
       if (source === window && isReaderMessage(data)) this.onSound(data);
@@ -80,8 +83,12 @@ export class AheadFeeder {
   start(): void {
     if (this.running) return;
     this.running = true;
-    document.dispatchEvent(new Event('earsight-listen'));
+    this.listen();
     this.feed();
+  }
+
+  private listen(): void {
+    document.dispatchEvent(new Event('earsight-listen'));
   }
 
   stop(): void {
@@ -137,6 +144,14 @@ export class AheadFeeder {
   }
 
   private onSound(message: ReaderMessage): void {
+    if (message.earsight === 'ready') {
+      if (this.running) this.listen();
+      return;
+    }
+    if (message.earsight === 'missed') {
+      if (this.running) this.onMissed();
+      return;
+    }
     if (message.earsight === 'file') this.files.add(message.stream);
     else if (message.earsight === 'end') this.use(message.stream).ended = true;
     else this.use(message.stream).plan.add(message.piece);

@@ -1,6 +1,7 @@
 import { AheadFeeder } from './ahead-feeder.ts';
 import type { SoundDelay } from './delay-line.ts';
-import type { BackgroundCommand, EngineCommand, EngineEvent, FilePart, FileReply, Message } from './messages.ts';
+import { HeadStart } from './head-start.ts';
+import { epochNow, type BackgroundCommand, type EngineCommand, type EngineEvent, type FilePart, type FileReply, type Message } from './messages.ts';
 import { Overlay } from './overlay.ts';
 import { loadSettings, onSettingsChanged } from './settings.ts';
 import { adapterFor } from './site-adapters.ts';
@@ -37,56 +38,119 @@ async function readRange(url: string, start: number, length: number): Promise<Fi
 }
 
 function listen(): void {
-  feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds), readRange);
+  feeder ??= new AheadFeeder(
+    tellEngine,
+    (upcoming, seconds) => void showAhead(upcoming, seconds),
+    readRange,
+    () => void showHint('Reload this page to get captions before the words are heard.'),
+  );
   feeder.start();
   void followProtectedSound();
 }
 
-/** What the engine was last told about protected sound in this session. */
-let delayTold: SoundDelay = 'off';
-let followingPlayers = false;
-/** The viewer chooses it: the sound then starts 9 s after play and after each skip. */
-let playLate = false;
-const DELAY_FOR: Record<string, SoundDelay> = { playing: 'playing', pause: 'paused', seeking: 'seeking' };
+const showHint = async (text: string) => (await open()).showHint(text);
 
-function tellDelay(state: SoundDelay): void {
-  if (state !== 'off' && !playLate) return;
-  if (state === delayTold && state !== 'seeking') return;
-  delayTold = state;
-  tellEngine({ target: 'engine', type: 'sound-delay', state });
+/** What the engine was last told about protected music in this session. */
+let delayTold: { state: SoundDelay; fast: boolean } = { state: 'off', fast: false };
+let followingPlayers = false;
+/** The viewer can turn it off. */
+let playLate = false;
+const headStart = new HeadStart();
+/** Another song after the end of one is no skip. */
+let hasEnded = false;
+
+function tellDelay(state: SoundDelay, fast = false): void {
+  if (state === delayTold.state && fast === delayTold.fast && state !== 'seeking') return;
+  if (state === 'playing' && delayTold.state === 'off') {
+    void showHint(
+      fast
+        ? 'This music is protected, so its first lines are captioned live. After about 15 s they come before they are sung.'
+        : 'This music is protected, so its sound starts after 9 s and the captions come first. The popup can turn this off.',
+    );
+  }
+  delayTold = { state, fast };
+  tellEngine({ target: 'engine', type: 'sound-delay', state, fast, at: epochNow() });
+}
+
+/** The player gets its own speed back first, whatever becomes of the message. */
+function playOnTime(): void {
+  headStart.reset();
+  tellDelay('off');
+}
+
+/** Music protected by DRM, as Spotify's. A picture would run ahead of its late sound, so video stays on time. */
+const isProtectedMusic = (media: HTMLMediaElement) =>
+  // Undefined on pages without HTTPS, where the browser has no DRM.
+  Boolean(media.mediaKeys) && !(media instanceof HTMLVideoElement && media.videoWidth > 0);
+
+const PLAYER_EVENTS = ['playing', 'timeupdate', 'pause', 'ended', 'seeking', 'emptied'] as const;
+
+function followMusic(player: HTMLMediaElement, type: (typeof PLAYER_EVENTS)[number]): void {
+  switch (type) {
+    case 'playing':
+      hasEnded = false;
+      headStart.run(player);
+      return tellDelay('playing', headStart.isFast(player));
+    case 'timeupdate':
+      if (player.paused || delayTold.state === 'off') return;
+      // Goes on after the player was muted for a while, too.
+      if (!headStart.isDone(player)) headStart.run(player);
+      return tellDelay('playing', headStart.isFast(player));
+    case 'pause':
+      headStart.stop();
+      // At the end of a song, what the player is ahead by is still to be heard.
+      if (delayTold.state !== 'off') tellDelay(player.ended ? 'playing' : 'paused');
+      return;
+    case 'ended':
+      hasEnded = true;
+      return;
+    case 'seeking':
+    case 'emptied':
+      if (delayTold.state === 'off' || (type === 'emptied' && hasEnded)) return;
+      headStart.reset();
+      if (!player.paused) headStart.run(player);
+      tellDelay('seeking', headStart.isFast(player));
+      if (player.paused) tellDelay('paused');
+  }
 }
 
 function delayPlayingSound(): void {
   const playing = [...document.querySelectorAll<HTMLMediaElement>('video, audio')].find((media) => !media.paused && !media.muted);
-  if (playing?.mediaKeys) tellDelay('playing');
+  if (playLate && playing && isProtectedMusic(playing)) followMusic(playing, 'playing');
 }
 
 /**
- * Sound protected by DRM, as on Spotify, cannot be read ahead. The engine plays it late instead, following the
- * player, and captions come before it is heard. Other sound is played on time.
+ * Music protected by DRM, as on Spotify, cannot be read ahead. Its player runs fast instead until it is ahead of what
+ * the engine plays, and captions come before their sound is heard. Other sound is played on time.
  */
 async function followProtectedSound(): Promise<void> {
-  delayTold = 'off';
+  delayTold = { state: 'off', fast: false };
   playLate = (await loadSettings()).playProtectedLate;
   delayPlayingSound();
   if (followingPlayers) return;
   followingPlayers = true;
   // Media events do not bubble, so this listens on the way down.
-  for (const type of Object.keys(DELAY_FOR)) {
+  for (const type of PLAYER_EVENTS) {
     document.addEventListener(
       type,
       ({ target }) => {
-        if (!(target instanceof HTMLMediaElement) || target.muted || !feeder) return;
-        if (target.mediaKeys) tellDelay(DELAY_FOR[type]!);
-        else if (type === 'playing') tellDelay('off');
+        // The extension was updated or removed, and with it the engine that plays the sound at normal speed.
+        if (!chrome.runtime?.id) return headStart.reset();
+        if (!(target instanceof HTMLMediaElement) || !feeder?.running || !playLate) return;
+        if (target.muted) {
+          if (!headStart.isFast(target)) return;
+          headStart.stop();
+          tellDelay('playing');
+        } else if (isProtectedMusic(target)) followMusic(target, type);
+        else if (type === 'playing') playOnTime();
       },
       { capture: true },
     );
   }
   // The engine outlives the page, and would go on delaying the sound of the next one.
-  window.addEventListener('pagehide', () => tellDelay('off'));
+  window.addEventListener('pagehide', playOnTime);
   window.addEventListener('pageshow', ({ persisted }) => {
-    if (persisted && feeder) delayPlayingSound();
+    if (persisted && feeder?.running) delayPlayingSound();
   });
 }
 /** The page that is captioned may be closing, or the extension may have been updated. */
@@ -103,6 +167,7 @@ async function show(event: EngineEvent): Promise<void> {
   if (event.type === 'ahead-refused') return feeder?.onRefused(event);
   if (event.type === 'stopped') {
     feeder?.stop();
+    headStart.reset();
     if (problemShown) setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
     else await close();
     return;
@@ -148,7 +213,7 @@ if (!globalThis.captionsInjected) {
   onSettingsChanged((settings) => void overlay?.then((view) => view.applySettings(settings)));
   onSettingsChanged(({ playProtectedLate }) => {
     playLate = playProtectedLate;
-    if (!playLate) tellDelay('off');
-    else if (feeder) delayPlayingSound();
+    if (!playLate) playOnTime();
+    else if (feeder?.running) delayPlayingSound();
   });
 }

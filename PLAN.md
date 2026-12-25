@@ -21,7 +21,7 @@ This file replaces the original blueprint. Where the two differ, this one wins.
 - No native binaries, tray apps or native messaging.
 - No processing tabs. Capture and inference live in the offscreen document.
 - No unbounded buffering. Every chunk is at most 8 s and the inference queue is bounded.
-- The captured tab always stays audible. The one exception is the 9 s delay for protected sound, which the viewer turns on.
+- The captured tab always stays audible. The one exception is protected music whose player cannot run fast: it starts after 9 s of silence. The viewer can turn that off.
 
 ## 2. Phase 0 results
 
@@ -89,7 +89,7 @@ The merged decoder is not used because it was 23% slower.
 
 ```text
 Browser tab --tabCapture--> OFFSCREEN DOCUMENT (reason: USER_MEDIA)
-  source --> delay worklet --> destination            on time, or 9 s late for protected sound if the viewer chose that
+  source --> tab-sound worklet --> destination        on time, or up to 9 s behind the player for protected music
   source --> AudioWorklet (copy, batch ~32 ms) --port--> DSP/VAD WORKER
     Rust: downmix, high-pass, resample to 16 kHz, bounded buffer, chunker
     Silero VAD on ORT's WASM (CPU) backend, and FireRedVAD for singing that Silero misses
@@ -185,14 +185,19 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 - Frames: the scripts run in every frame of YouTube and of allowed sites, because many players sit in one. A frame that loads after Start joins through `frame-starter.ts`. A frame shows only the captions read ahead for its own player; the page around it shows the live ones.
 - Which player: the one that plays, or before anything plays, the first one whose sound is known. Every frame chooses for itself, and the engine listens to one of them: the last one that started. A player that only loads cannot take over from one that plays, and a page whose sound was turned down sends it again when its player starts.
 - Players off the page: some sites play from an element that is not in the document, where captions could not find it. The page script moves it into a hidden `<earsight-media>` element.
-- YouTube is read ahead from the manifest. Any other site is asked about the first time captions start there, together with the sites of the frames in the page. Once allowed, the page script is registered for them (`registerContentScripts`, world `MAIN`, `document_start`) and works from the next page on. Asking for all sites at install would bring the browser's "read and change all your data" warning.
+- YouTube is read ahead from the manifest. Any other site is asked about the first time captions start there, together with the sites of the frames in the page. Once allowed, the page script is registered for them (`registerContentScripts`, world `MAIN`, `document_start`) and works from the next page on. When captions start in a page without it, it is added at once, which the Start click allows for that tab, and reads what the player loads from then on. If the player goes on with sound it loaded before, a hint asks the viewer to reload the page. Asking for all sites at install would bring the browser's "read and change all your data" warning.
 - Measured 2026-12-24 on 3 Jam-ALT songs (English, French, Spanish) as fragmented MP4 in an audio element, against the same file played as a plain audio source and captioned live: lines shown before they are sung 149 of 151 against 44 of 152; median 3.2 s early against 3.0 s late; wrong words 9.2% against 9.0%.
 
-### Playing protected sound late (`delay-line.ts`, `delayed-captions.ts`)
+### Getting ahead of protected music (`head-start.ts`, `delay-line.ts`, `delayed-captions.ts`)
 
-- Sound protected by DRM cannot be read ahead. The extension already plays the captured tab itself, so it can play it 9 s late and show the captions first. All tab sound passes the `delay` worklet, which plays it on time unless asked otherwise.
-- It is on only when the viewer turns on "Play protected music 9 s late" and the player that plays, unmuted, has DRM keys (`mediaKeys`). It is off by default, because the sound then starts 9 s after play and after each skip.
-- The delay follows the player. A pause holds the sound that is waiting, and a skip empties it. Leaving the page ends the delay. Other sound that keeps coming for half a second without a gap while the player is paused ends the delay too, so that the tab does not stay silent. Captions wait too, and appear 0.5 s before their sound comes out.
+- Sound protected by DRM cannot be read ahead. The extension already plays the captured tab itself, so it can play it later than it hears it and show the captions first. All tab sound passes the `tab-sound` worklet, which plays it on time unless asked otherwise.
+- To get ahead without silence, the page's player runs at 1.5 times the speed until it has gained 9 s, which takes 18 s. The worklet turns its sound back to normal speed, for the speakers and for the recogniser. Full lines come in time from about second 13 after play or a skip; before that they are live.
+- Players that write their own speed, as Spotify's does about every 10 s, are held at 1.5 by the page script, which keeps what the page wrote and gives it back afterwards. A pause, muting, a skip, a stop, another page or an update of the extension also gives the player its own speed back.
+- A change of speed is heard in the captured sound about 103 ms after it is made. The worklet is told when that is, because it cannot hear it.
+- Measured 2026-12-25 on what the extension itself plays, with 35 s of a song, against the original: it starts 0.35 s after play, has no holes, matches at all 71 places compared, and shifts once by 10 ms where the player goes back to normal speed. Tones above 16 kHz are missing until then.
+- A player without the page script, or with a speed of its own, is played 9 s late instead, after 9 s of silence.
+- It is on unless the viewer turns off "Get ahead of protected music", and only while the player that plays, unmuted, has DRM keys (`mediaKeys`) and no picture. It was off by default at first: captions on Spotify then came live, after the singing, and nothing said why. A hint now explains it when it starts.
+- What is played follows the player. A pause holds the sound that is waiting. A skip, or another song before the end of one, empties it; the end of a song does not, so its last 9 s are heard. Leaving the page ends the delay. Other sound that keeps coming for half a second without a gap while the player is paused ends the delay too, so that the tab does not stay silent. Captions wait too, and appear 0.5 s before their sound comes out.
 - Why 9 s: measured 2026-12-24 on live captions of 3 Jam-ALT songs (152 lines, 80 captions). A finished caption was ready a median 5.8 s after its singing started, 90% within 8.2 s, the slowest after 9.6 s.
 
 | Delay | Finished lines in time |
@@ -204,8 +209,9 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 | 10 s | 99% |
 
 - Live previews, counted in time when half the words are there, reach 59% at 4 s, 74% at 6 s and 96% at 9 s.
-- It also applies to protected video. The picture is not delayed, so it runs 9 s ahead of the sound.
-- In the browser test the first line came 4.0 s after play with the switch off, and 9.0 s with it on, as a finished sentence. It has not been tried on real Spotify.
+- Protected video stays on time and is captioned live, because its picture would run 9 s ahead of the sound.
+- Measured 2026-12-25 on 70 s each of 3 Jam-ALT songs (58 sung lines) in a protected test player: at least 55 lines on screen before they are heard, typically 0.7 s early.
+- In the browser test the first line came 4.2 s after play with the switch off. With it on, a line was shown 0.4 s before it is heard once the player was ahead.
 
 ### Overlay (`content.ts`)
 
@@ -220,7 +226,7 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 
 ### Popup
 
-Start/Stop, language, model, the switches "Read ahead on every site" and "Play protected music 9 s late", appearance, download progress, inference latency, dropped-chunk count, and errors that name the fix.
+Start/Stop, language, model, the switches "Read ahead on every site" and "Get ahead of protected music", appearance, download progress, inference latency, dropped-chunk count, and errors that name the fix.
 
 ## 5. Phases
 
@@ -236,6 +242,6 @@ Start/Stop, language, model, the switches "Read ahead on every site" and "Play p
 
 - **Other GPUs.** Only an RTX 5080 has been measured. Turbo may be too slow or too large for ordinary laptops.
 - **Fullscreen and embedded players.** The top-layer approach works on test pages but has not been tried on real sites yet.
-- **Protected sites.** Tab capture does deliver audio from a Widevine-protected test stream in Chrome 159, so copy protection alone should not block Spotify's web player. Spotify itself still has to be checked with a logged-in account, also for the 9 s delay, which only starts when the extension can find the player on the page. Netflix and similar services are untested and not promised. With the delay on, their picture would run ahead of the sound.
+- **Protected sites.** Tab capture does deliver audio from a Widevine-protected test stream in Chrome 159, so copy protection alone should not block Spotify's web player. Checked on Spotify itself with a logged-in account on 2026-12-25: the sound is encrypted, and the player is found and counts as music without a picture, and it holds 1.5 times the speed. Captions there were checked by eye and ear, not measured. Netflix and similar services are untested and not promised.
 - **Singing.** About a fifth of the sung words are still wrong or missing (19.8% on 24 Jam-ALT songs in a test build, 2026-12-23; 24 to 27% on fast and mixed-language songs, 2026-12-22), and heavily processed vocals are mostly missed. Melodic speech such as recitation has not been tested.
 - **Memory.** ORT holds each model file in memory while building the session, on top of the peaks in section 2.

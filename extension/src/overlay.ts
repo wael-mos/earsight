@@ -5,6 +5,7 @@ import type { SiteAdapter } from './site-adapters.ts';
 
 const HISTORY_LIMIT = 200;
 const BEHIND_MS = 3_000;
+const HINT_VISIBLE_MS = 12_000;
 const MIN_VISIBLE_MS = 5_000;
 const MS_PER_CHARACTER = 70;
 const MIN_TEXT_PX = 16;
@@ -93,6 +94,8 @@ export class Overlay {
   private readonly listeners = new AbortController();
   private readonly observers: { disconnect(): void }[] = [];
   private hideTimer: ReturnType<typeof setTimeout> | undefined;
+  private hint: string | undefined;
+  private hintTimer: ReturnType<typeof setTimeout> | undefined;
   /** The later pages of a caption too long for the lines on screen. */
   private pageTimers: ReturnType<typeof setTimeout>[] = [];
   /** Who said the last finished phrase whose voice was recognised. */
@@ -199,13 +202,26 @@ export class Overlay {
   }
 
   setStatus(text: string | undefined): void {
-    this.status.textContent = text ?? '';
-    this.status.hidden = text === undefined;
+    const shown = text ?? this.hint;
+    this.status.textContent = shown ?? '';
+    this.status.hidden = shown === undefined;
     this.updateVisibility();
+  }
+
+  /** Takes the place of an empty status long enough to be read, also while captions come and go. */
+  showHint(text: string): void {
+    clearTimeout(this.hintTimer);
+    this.hint = text;
+    this.setStatus(undefined);
+    this.hintTimer = setTimeout(() => {
+      this.hint = undefined;
+      this.setStatus(undefined);
+    }, HINT_VISIBLE_MS);
   }
 
   remove(): void {
     clearTimeout(this.hideTimer);
+    clearTimeout(this.hintTimer);
     this.clearPages();
     this.listeners.abort();
     for (const observer of this.observers) observer.disconnect();
