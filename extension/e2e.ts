@@ -2,7 +2,7 @@
 // Then restarts the browser and checks that the model is not downloaded again.
 // Models are served from ../bench/models (see `bun run models` there).
 import { createReadStream } from 'node:fs';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { launchChromium, unpackedExtensionId } from '../tools/chromium.ts';
@@ -209,6 +209,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/long.mp3': ['audio/mpeg', Buffer.concat(Array<Buffer>(5).fill(speechMp3))],
   '/ahead-mp3': ['text/html', aheadMp3Page('/clip.mp3')],
   '/ahead-mp3-90s': ['text/html', aheadMp3Page('/clip-90s.mp3')],
+  '/ahead-crash': ['text/html', aheadMp3Page('/clip-90s.mp3')],
   '/ahead-tracks': ['text/html', AHEAD_TRACKS_PAGE],
   '/ahead-open': ['text/html', AHEAD_TRACKS_PAGE],
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
@@ -259,23 +260,28 @@ let browser = await launchChromium(browserName, flags, undefined, { sound: true 
 /** Reloading the extension right after a stop can leave the old offscreen document half closed, and start then hangs. */
 let loadedIn: typeof browser | undefined;
 
-async function openPage(url: string) {
-  const targetId = await browser.openWindow(url);
-  const { sessionId } = await browser.send<{ sessionId: string }>('Target.attachToTarget', {
-    targetId,
-    flatten: true,
-  });
-  const screenshot = async (name: string) => {
-    const { data } = await browser.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, sessionId);
-    await writeFile(join(SCREENSHOTS, `${name}.png`), data, 'base64');
-  };
-  const evaluate = async <T>(expression: string): Promise<T> => {
+async function attach(targetId: string): Promise<string> {
+  return (await browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+}
+
+/** Runs code in a page or a worker. */
+function evaluateIn(sessionId: string) {
+  return async <T>(expression: string): Promise<T> => {
     const { result, exceptionDetails } = await browser.send<{
       result: { value: T };
       exceptionDetails?: { exception?: { description?: string } };
     }>('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? 'evaluation failed');
     return result.value;
+  };
+}
+
+async function openPage(url: string) {
+  const sessionId = await attach(await browser.openWindow(url));
+  const evaluate = evaluateIn(sessionId);
+  const screenshot = async (name: string) => {
+    const { data } = await browser.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, sessionId);
+    await writeFile(join(SCREENSHOTS, `${name}.png`), data, 'base64');
   };
   const loaded = async (address: string) => {
     const ready = `location.href === ${JSON.stringify(address)} && document.readyState === 'complete'`;
@@ -542,6 +548,91 @@ async function checkLeaving(player: 'paused' | 'playing') {
   await stopCaptions(popup);
 }
 
+/** The workers that detect speech, in the order they started. Those that start later are added. */
+async function watchSpeechWorkers(): Promise<string[]> {
+  const { targetInfos } = await browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+  const engine = targetInfos.find(({ url }) => url.endsWith('/offscreen.html'));
+  if (!engine) throw new Error('the engine is not running');
+  const workers: string[] = [];
+  // Workers can only be reached through the page that started them.
+  browser.events.on('Target.attachedToTarget', (worker: { sessionId: string; targetInfo: { url: string } }) => {
+    if (worker.targetInfo.url.endsWith('/speech-worker.js')) workers.push(worker.sessionId);
+  });
+  const options = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
+  await browser.send('Target.setAutoAttach', options, await attach(engine.targetId));
+  return workers;
+}
+
+/** From now on, the worker fails when it hands sound to the Rust code. */
+async function breakWorker(worker: string | undefined) {
+  if (!worker) throw new Error('the speech worker is not running');
+  await evaluateIn(worker)(`Float32Array.prototype.set = () => { throw new Error('broken by the test'); }; undefined`);
+}
+
+/** Captions must end by themselves, and the viewer must be told why. */
+async function failsVisibly(page: Page, popup: Page) {
+  const isTold = async () => (await page<string>(STATUS_TEXT)).includes('Speech detection failed');
+  const hasStopped = () => popup<boolean>(`chrome.storage.session.get('state').then(({ state }) => state.phase === 'stopped')`);
+  const deadline = Date.now() + 10_000;
+  while (!(await isTold()) || !(await hasStopped())) {
+    if (Date.now() > deadline) throw new Error('captions did not stop with a message that speech detection failed');
+  }
+}
+
+/** After speech detection crashed, or could not even load, a new start has to work without reloading the extension. */
+async function checkCrash() {
+  const { page, popup } = await startCaptions('/crash');
+  const [worker] = await watchSpeechWorkers();
+  await breakWorker(worker);
+  await page('clip.play().then(() => clip.pause())');
+  await failsVisibly(page, popup);
+  const failedAt = Date.now();
+  const { popup: afterCrash } = await startCaptions('/crash', {}, page);
+  await firstLine(page);
+  await page(`globalThis.host = document.querySelector('div[popover]'); undefined`);
+  while (Date.now() - failedAt < 9_000) {
+    if (!(await page<boolean>('host.isConnected'))) throw new Error('the message about the crash took the new captions with it');
+  }
+  await stopCaptions(afterCrash);
+
+  const file = join(EXTENSION, 'speech-worker.js');
+  await afterCrash('chrome.offscreen.closeDocument()');
+  await rename(file, `${file}.away`);
+  try {
+    // The start itself may already fail with the message that is checked next.
+    await startCaptions('/crash', {}, page).catch(() => undefined);
+    await failsVisibly(page, afterCrash);
+  } finally {
+    await rename(`${file}.away`, file);
+  }
+  const { popup: afterwards } = await startCaptions('/crash', {}, page);
+  await page('clip.pause(); clip.currentTime = 0; undefined');
+  const { text } = await firstLine(page);
+  console.log(`CRASH OK: told twice, and captioned after each new start: ${text}`);
+  await stopCaptions(afterwards);
+}
+
+/** When only reading ahead crashes, the sound is captioned live instead. */
+async function checkAheadCrash() {
+  const workers = await watchSpeechWorkers();
+  const { page, popup } = await startCaptions('/ahead-crash');
+  await linesAhead(popup, 1);
+  // The first one listens to the tab.
+  await breakWorker(workers[1]);
+  await page('clip.currentTime = 40; clip.play()');
+  const text = await popup<string>(`new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error('no live captions after reading ahead crashed')), 15000);
+    const check = (m) => {
+      if (m.type === 'caption') resolve(m.caption.text);
+      if (m.type === 'error') reject(new Error(m.message));
+    };
+    events.forEach(check);
+    chrome.runtime.onMessage.addListener(check);
+  })`);
+  console.log(`AHEAD CRASH OK: captioned live instead: ${text}`);
+  await stopCaptions(popup);
+}
+
 /** As the popup and the shortcut do: a start while captions run would drop the new tab's first events. */
 function stopCaptions(popup: Page) {
   return popup(`new Promise((resolve, reject) => {
@@ -627,6 +718,8 @@ try {
   await checkPicture();
   await checkLeaving('paused');
   await checkLeaving('playing');
+  await checkCrash();
+  await checkAheadCrash();
 } finally {
   await browser.quit();
   await browser.deleteProfile();

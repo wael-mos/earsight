@@ -1,6 +1,7 @@
 import { isUnusable } from './caption-quality.ts';
 import type { Captioner } from './captioner.ts';
 import type { AheadSound, EngineEvent, SpeechSegment, SpeechWorkerCommand, SpeechWorkerEvent, VoiceTurn } from './messages.ts';
+import { startSpeechWorker } from './start-speech-worker.ts';
 import type { Voices } from './voices.ts';
 
 const SAMPLE_RATE = 48_000;
@@ -29,7 +30,7 @@ export class AheadListener {
   active = false;
   /** Whether the player of this video plays, as its page last told. */
   playing = false;
-  private readonly worker = new Worker('speech-worker.js', { type: 'module' });
+  private readonly worker = startSpeechWorker((event) => this.onWorkerEvent(event));
   /** Old stretches the worker has not finished with. What it finds in them is ignored. */
   private abandoned = 0;
   private listening = false;
@@ -48,9 +49,7 @@ export class AheadListener {
     private readonly voices: Voices,
     private readonly publish: (event: EngineEvent) => void,
     private readonly hooks: Hooks,
-  ) {
-    this.worker.onmessage = ({ data }: MessageEvent<SpeechWorkerEvent>) => this.onWorkerEvent(data);
-  }
+  ) {}
 
   hear(sound: AheadSound): void {
     this.playing = sound.playing;
@@ -71,11 +70,7 @@ export class AheadListener {
         const [left, right] = await decode(sound, before);
         if (stretch === this.stretch) this.tell({ type: 'hear', left, right }, [left.buffer, right.buffer]);
       })
-      .catch((error: unknown) => {
-        console.error('The sound of this video cannot be read ahead', error);
-        this.unreadable = true;
-        this.pause();
-      });
+      .catch((error: unknown) => this.giveUp(error));
   }
 
   /** The video ends here, so the last phrase is complete. */
@@ -100,6 +95,13 @@ export class AheadListener {
     await this.captioning;
   }
 
+  /** Live captions take over for the rest of this video. */
+  private giveUp(error: unknown): void {
+    console.error('The sound of this video cannot be read ahead', error);
+    this.unreadable = true;
+    this.pause();
+  }
+
   private abandon(): void {
     this.stretch++;
     this.waiting = [];
@@ -111,7 +113,7 @@ export class AheadListener {
   }
 
   private onWorkerEvent(event: SpeechWorkerEvent): void {
-    if (event.type === 'error') return this.hooks.failed(new Error(event.message));
+    if (event.type === 'error') return this.giveUp(event.message);
     if (event.type === 'abandoned') this.abandoned--;
     if (event.type === 'stopped' && this.abandoned === 0) this.listening = false;
     if (event.type !== 'speech' || this.abandoned > 0) return;

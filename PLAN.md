@@ -122,6 +122,7 @@ Offscreen documents only get `chrome.runtime`, so captions go through the servic
 
 - Each 512-sample frame is prefixed with the previous frame's last 64 samples (576 in total), and the model state is carried between frames.
 - It runs in the DSP worker with its own ORT instance, so it never waits for Whisper. The hard-fail rule does not apply to it: it is meant to run on the CPU.
+- When that worker crashes or cannot load, captions stop with a message, and the next start gets a new worker. Sound read ahead has a worker of its own: when only that one crashes, the rest of the sound is captioned live.
 
 ### Singing (`missed_voice.rs`, `music-remover.ts`)
 

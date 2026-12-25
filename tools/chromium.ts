@@ -1,6 +1,7 @@
 // Runs on Node: loading an unpacked extension needs Chromium's --remote-debugging-pipe (fds 3 and 4).
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ export function unpackedExtensionId(path: string): string {
   return [...digest].map((digit) => String.fromCharCode(97 + parseInt(digit, 16))).join('');
 }
 
-function openPipe(write: Writable, read: Readable): Send {
+function openPipe(write: Writable, read: Readable, events: EventEmitter): Send {
   let nextId = 0;
   let buffered = '';
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
@@ -28,7 +29,14 @@ function openPipe(write: Writable, read: Readable): Send {
     const messages = (buffered + chunk).split('\0');
     buffered = messages.pop() ?? '';
     for (const text of messages) {
-      const message = JSON.parse(text) as { id?: number; result?: unknown; error?: { message: string } };
+      const message = JSON.parse(text) as {
+        id?: number;
+        result?: unknown;
+        error?: { message: string };
+        method?: string;
+        params?: unknown;
+      };
+      if (message.method) events.emit(message.method, message.params);
       const call = message.id === undefined ? undefined : pending.get(message.id);
       if (!call) continue;
       pending.delete(message.id!);
@@ -74,10 +82,13 @@ export async function launchChromium(
     { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] },
   );
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-  const send = openPipe(child.stdio[3] as Writable, child.stdio[4] as Readable);
+  const events = new EventEmitter();
+  const send = openPipe(child.stdio[3] as Writable, child.stdio[4] as Readable, events);
   return {
     profile,
     send,
+    /** What the browser reports by itself, by method, such as `Target.attachedToTarget`. */
+    events,
     exited,
     /** Opens a page in a window of its own. */
     async openWindow(url: string): Promise<string> {

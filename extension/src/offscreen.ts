@@ -24,6 +24,7 @@ import { fetchModel } from './model-cache.ts';
 import { downloadBytes, modelsFor, type ModelName } from './models.ts';
 import { MusicRemover } from './music-remover.ts';
 import { PhraseQueue } from './phrase-queue.ts';
+import { startSpeechWorker } from './start-speech-worker.ts';
 import { TabCapture } from './tab-capture.ts';
 import { splitCaption } from './voice-changes.ts';
 import { Voices } from './voices.ts';
@@ -36,9 +37,15 @@ function sharedPrefixLength(a: string, b: string): number {
   return length;
 }
 
-const speechWorker = new Worker('speech-worker.js', { type: 'module' });
+const newSpeechWorker = () =>
+  startSpeechWorker((event) => {
+    if (event.type === 'error') speechWorker = undefined;
+    session?.onWorkerEvent(event);
+  });
+/** Started with the document, so that captions start sooner. Missing after an error, until the next session. */
+let speechWorker: Worker | undefined = newSpeechWorker();
 const tellWorker = (command: SpeechWorkerCommand, transfer: Transferable[] = []) =>
-  speechWorker.postMessage(command, transfer);
+  speechWorker?.postMessage(command, transfer);
 
 const voices = new Voices();
 const musicRemover = new MusicRemover();
@@ -150,6 +157,7 @@ class Session {
 
   private async prepare(): Promise<void> {
     const { signal } = this.cancelled;
+    speechWorker ??= newSpeechWorker();
     await loadModels(modelsFor(this.settings.model, this.settings.language), signal);
     signal.throwIfAborted();
     this.listening = true;
@@ -177,7 +185,11 @@ class Session {
         break;
       case 'error':
         this.workerStopped.resolve();
-        publish({ target: 'ui', type: 'error', message: event.message });
+        publish({
+          target: 'ui',
+          type: 'error',
+          message: `Speech detection failed, so captions stopped. Start them again. (${event.message})`,
+        });
         enqueue(stop);
     }
   }
@@ -305,8 +317,6 @@ class Session {
 }
 
 let session: Session | undefined;
-
-speechWorker.onmessage = ({ data }: MessageEvent<SpeechWorkerEvent>) => session?.onWorkerEvent(data);
 
 async function stop(): Promise<void> {
   if (!session) return;

@@ -16,6 +16,7 @@ declare global {
 
 let overlay: Promise<Overlay> | undefined;
 let problemShown = false;
+let problemTimer: ReturnType<typeof setTimeout> | undefined;
 
 const open = () => (overlay ??= loadSettings().then((settings) => new Overlay(settings, adapterFor(location.hostname))));
 
@@ -168,11 +169,13 @@ async function show(event: EngineEvent): Promise<void> {
   if (event.type === 'stopped') {
     feeder?.stop();
     headStart.reset();
-    if (problemShown) setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
+    if (problemShown) problemTimer = setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
     else await close();
     return;
   }
   if (isFrame) return event.type === 'listening' ? listen() : undefined;
+  // Captions may have been started again while the problem was still shown.
+  clearTimeout(problemTimer);
   const view = await open();
   problemShown = event.type === 'error';
   switch (event.type) {

@@ -129,7 +129,7 @@ class Listener {
 }
 
 function fail(error: unknown): void {
-  emit({ type: 'error', message: `Speech detection failed: ${describeError(error)}` });
+  emit({ type: 'error', message: describeError(error) });
 }
 
 ort.env.wasm.wasmPaths = asset('ort/');
