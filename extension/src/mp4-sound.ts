@@ -61,6 +61,8 @@ export function join(parts: Uint8Array[]): Uint8Array {
 function trackOf(moov: Uint8Array, box: Box): { timescale: number; defaultDuration: number } {
   const mdhd = find(moov, box, 'trak', 'mdia', 'mdhd');
   if (!mdhd) throw new Error('This MP4 file has no track timing.');
+  const stsd = find(moov, box, 'trak', 'mdia', 'minf', 'stbl', 'stsd');
+  if (stsd && boxAt(moov, stsd.dataAt + 8)?.type === 'enca') throw new Error('This sound is encrypted.');
   const timescale = u32(moov, mdhd.dataAt + (moov[mdhd.dataAt] === 1 ? 20 : 12));
   const trex = find(moov, box, 'mvex', 'trex');
   return { timescale, defaultDuration: trex ? u32(moov, trex.dataAt + 12) : 0 };

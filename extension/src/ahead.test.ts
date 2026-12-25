@@ -54,10 +54,10 @@ const u32 = (value: number) => [value >>> 24, (value >>> 16) & 255, (value >>> 8
 const box = (type: string, ...data: number[]) => [...u32(data.length + 8), ...[...type].map((c) => c.charCodeAt(0)), ...data];
 const full = (type: string, version: number, flags: number, ...data: number[]) =>
   box(type, version, (flags >> 16) & 255, (flags >> 8) & 255, flags & 255, ...data);
-const moov = (timescale: number, defaultDuration: number) =>
+const moov = (timescale: number, defaultDuration: number, ...minf: number[]) =>
   box(
     'moov',
-    ...box('trak', ...box('mdia', ...full('mdhd', 0, 0, ...u32(0), ...u32(0), ...u32(timescale), ...u32(0)))),
+    ...box('trak', ...box('mdia', ...full('mdhd', 0, 0, ...u32(0), ...u32(0), ...u32(timescale), ...u32(0)), ...minf)),
     ...box('mvex', ...full('trex', 0, 0, ...u32(1), ...u32(1), ...u32(defaultDuration), ...u32(0), ...u32(0))),
   );
 const fragment = (start: number[], durations: number[] | number, version = 0) => {
@@ -82,6 +82,13 @@ describe('Mp4Sound', () => {
       expect([...pieces[1]!.init]).toEqual([...FTYP, ...moov(48000, 0)]);
       expect([...pieces[1]!.bytes]).toEqual(fragment(u32(48000), [1024, 2048]));
     }
+  });
+
+  test('refuses encrypted sound', () => {
+    const minf = (entry: string) => box('minf', ...box('stbl', ...full('stsd', 0, 0, ...u32(1), ...box(entry, 0))));
+    const read = (entry: string) => () => new Mp4Sound().push(Uint8Array.from([...FTYP, ...moov(48000, 0, ...minf(entry))]));
+    expect(read('enca')).toThrow('encrypted');
+    expect(read('mp4a')).not.toThrow();
   });
 
   test('reads 64-bit starts and default durations from the fragment or the header', () => {
