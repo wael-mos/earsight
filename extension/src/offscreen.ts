@@ -28,8 +28,10 @@ import { startSpeechWorker } from './start-speech-worker.ts';
 import { TabCapture } from './tab-capture.ts';
 import { splitCaption } from './voice-changes.ts';
 import { Voices } from './voices.ts';
+import { watchGpu } from './webgpu.ts';
 
-const publish = (event: EngineEvent) => void chrome.runtime.sendMessage(event).catch(() => undefined);
+const deliver = (event: EngineEvent) => chrome.runtime.sendMessage(event).catch(() => undefined);
+const publish = (event: EngineEvent) => void deliver(event);
 
 function sharedPrefixLength(a: string, b: string): number {
   let length = 0;
@@ -86,7 +88,18 @@ async function loadModels(models: ModelName[], signal: AbortSignal): Promise<voi
   for (const [i, model] of missing.entries()) {
     signal.throwIfAborted();
     await loadInto(loaded, model, files[i]!);
+    await watchGpu(onGpuLost);
   }
+}
+
+let gpuLost = false;
+
+function onGpuLost(): void {
+  gpuLost = true;
+  if (session) {
+    publish({ target: 'ui', type: 'error', message: 'The graphics card was reset, so captions stopped. Start them again.' });
+  }
+  enqueue(quit);
 }
 
 class Session {
@@ -150,7 +163,7 @@ class Session {
     session.ready = session.prepare().catch((error: unknown) => {
       if (session.cancelled.signal.aborted) return;
       publish({ target: 'ui', type: 'error', message: describeError(error) });
-      enqueue(stop);
+      enqueue(quit);
     });
     return session;
   }
@@ -311,8 +324,12 @@ class Session {
   }
 
   private fail(error: unknown): void {
-    publish({ target: 'ui', type: 'error', message: `Transcription failed: ${describeError(error)}` });
-    enqueue(stop);
+    // A lost graphics card makes what runs on it fail too, and the viewer has been told.
+    if (!gpuLost) {
+      const message = `Transcription failed, so captions stopped. Start them again. (${describeError(error)})`;
+      publish({ target: 'ui', type: 'error', message });
+    }
+    enqueue(quit);
   }
 }
 
@@ -322,7 +339,13 @@ async function stop(): Promise<void> {
   if (!session) return;
   await session.close();
   session = undefined;
-  publish({ target: 'ui', type: 'stopped' });
+  await deliver({ target: 'ui', type: 'stopped' });
+}
+
+/** onnxruntime cannot leave a broken graphics device, not even with new models. The next start gets a new engine. */
+async function quit(): Promise<void> {
+  await stop();
+  window.close();
 }
 
 async function run(command: EngineCommand): Promise<void> {

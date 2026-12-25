@@ -548,10 +548,14 @@ async function checkLeaving(player: 'paused' | 'playing') {
   await stopCaptions(popup);
 }
 
+async function findEngine() {
+  const { targetInfos } = await browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+  return targetInfos.find(({ url }) => url.endsWith('/offscreen.html'));
+}
+
 /** The workers that detect speech, in the order they started. Those that start later are added. */
 async function watchSpeechWorkers(): Promise<string[]> {
-  const { targetInfos } = await browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
-  const engine = targetInfos.find(({ url }) => url.endsWith('/offscreen.html'));
+  const engine = await findEngine();
   if (!engine) throw new Error('the engine is not running');
   const workers: string[] = [];
   // Workers can only be reached through the page that started them.
@@ -570,12 +574,12 @@ async function breakWorker(worker: string | undefined) {
 }
 
 /** Captions must end by themselves, and the viewer must be told why. */
-async function failsVisibly(page: Page, popup: Page) {
-  const isTold = async () => (await page<string>(STATUS_TEXT)).includes('Speech detection failed');
+async function failsVisibly(page: Page, popup: Page, problem: string) {
+  const isTold = async () => (await page<string>(STATUS_TEXT)).includes(problem);
   const hasStopped = () => popup<boolean>(`chrome.storage.session.get('state').then(({ state }) => state.phase === 'stopped')`);
   const deadline = Date.now() + 10_000;
   while (!(await isTold()) || !(await hasStopped())) {
-    if (Date.now() > deadline) throw new Error('captions did not stop with a message that speech detection failed');
+    if (Date.now() > deadline) throw new Error(`captions did not stop with this message: ${problem}`);
   }
 }
 
@@ -585,7 +589,7 @@ async function checkCrash() {
   const [worker] = await watchSpeechWorkers();
   await breakWorker(worker);
   await page('clip.play().then(() => clip.pause())');
-  await failsVisibly(page, popup);
+  await failsVisibly(page, popup, 'Speech detection failed');
   const failedAt = Date.now();
   const { popup: afterCrash } = await startCaptions('/crash', {}, page);
   await firstLine(page);
@@ -601,7 +605,7 @@ async function checkCrash() {
   try {
     // The start itself may already fail with the message that is checked next.
     await startCaptions('/crash', {}, page).catch(() => undefined);
-    await failsVisibly(page, afterCrash);
+    await failsVisibly(page, afterCrash, 'Speech detection failed');
   } finally {
     await rename(`${file}.away`, file);
   }
@@ -610,6 +614,30 @@ async function checkCrash() {
   const { text } = await firstLine(page);
   console.log(`CRASH OK: told twice, and captioned after each new start: ${text}`);
   await stopCaptions(afterwards);
+}
+
+/** A reset of the graphics card, as by its driver or by sleep, must not need a reload of the extension. */
+async function checkLostGpu() {
+  const { page, popup } = await startCaptions('/gpu');
+  await page('clip.play(); undefined');
+  await browser.send('Browser.crashGpuProcess');
+  await failsVisibly(page, popup, 'The graphics card was reset');
+  await page('clip.pause(); clip.currentTime = 0; undefined');
+  const { popup: afterwards } = await startCaptions('/gpu', {}, page);
+  await firstLine(page);
+  await stopCaptions(afterwards);
+
+  // While captions are off, the viewer should not notice it at all. The engine closes itself as soon as it does.
+  await browser.send('Browser.crashGpuProcess');
+  const deadline = Date.now() + 10_000;
+  while (await findEngine()) {
+    if (Date.now() > deadline) throw new Error('the engine stayed open with a lost graphics card');
+  }
+  await page('clip.pause(); clip.currentTime = 0; undefined');
+  const { popup: later } = await startCaptions('/gpu', {}, page);
+  const { text } = await firstLine(page);
+  console.log(`LOST GPU OK: told while captions ran, and captioned after each new start: ${text}`);
+  await stopCaptions(later);
 }
 
 /** When only reading ahead crashes, the sound is captioned live instead. */
@@ -720,6 +748,7 @@ try {
   await checkLeaving('playing');
   await checkCrash();
   await checkAheadCrash();
+  await checkLostGpu();
 } finally {
   await browser.quit();
   await browser.deleteProfile();

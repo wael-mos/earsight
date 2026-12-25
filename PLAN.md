@@ -151,6 +151,7 @@ Offscreen documents only get `chrome.runtime`, so captions go through the servic
 - As a second safeguard, a pass that suddenly loses most of the text already shown for the phrase is ignored. If it is the final pass, the live text stays and is marked uncertain (`losesWords`).
 - Three stock FP16 sessions: encoder, first decoder step, and cached decoder step. Encoder output and key/value caches stay in GPU buffers, and every GPU tensor is disposed after use.
 - At startup the extension requires a hardware WebGPU adapter with `shader-f16`, and fails with a clear message otherwise.
+- When the graphics card is reset, as by its driver or by sleep, onnxruntime stays bound to the lost device, also for models loaded afterwards. So the engine closes itself, and the next start loads the models into a new one. It does the same after any failure of the caption models. The viewer is told only when captions were running.
 - Language, task and special-token IDs, mel bins and layer counts come from the model's own config files. They differ between small and turbo.
 - Queue (`phrase-queue.ts`): one job runs at a time and at most one finished chunk waits. A newer finished chunk replaces the waiting one, which is reported as skipped.
 - Interim captions: about every 0.4 s the phrase so far is transcribed again from its start. This only uses spare time; a finished chunk cancels it. Only confident interim text is shown.

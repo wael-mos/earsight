@@ -18,5 +18,18 @@ export async function prepareGpu(): Promise<void> {
   await initDsp({ module_or_path: asset('dsp_core_bg.wasm') });
 }
 
+let watched: GPUDevice | undefined;
+
+/** Calls `lost` when the graphics card is reset, as by its driver or by sleep. Needs a loaded model. */
+export async function watchGpu(lost: () => void): Promise<void> {
+  const device = await ort.env.webgpu.device;
+  if (device === watched) return;
+  watched = device;
+  // Releasing the last model gives the device up on purpose.
+  void device.lost.then(({ reason }) => {
+    if (reason !== 'destroyed') lost();
+  });
+}
+
 export const tokenTensor = (tokens: number[]) =>
   new ort.Tensor('int64', BigInt64Array.from(tokens, BigInt), [1, tokens.length]);
