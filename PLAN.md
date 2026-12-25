@@ -1,6 +1,6 @@
 # Earsight: plan
 
-A Manifest V3 extension that captions any browser tab in real time, with YouTube as the best-supported site. Audio is captured with `tabCapture`, processed in Rust/WASM, and transcribed by Whisper on the local GPU through WebGPU, all inside a `chrome.offscreen` document.
+A Manifest V3 extension that captions any browser tab in real time, with YouTube as the best-supported site. Audio is captured with `tabCapture`, processed in Rust/WASM, and transcribed by Cohere Transcribe or Whisper on the local GPU through WebGPU, all inside a `chrome.offscreen` document.
 
 This file replaces the original blueprint. Where the two differ, this one wins.
 
@@ -21,7 +21,7 @@ This file replaces the original blueprint. Where the two differ, this one wins.
 - No native binaries, tray apps or native messaging.
 - No processing tabs. Capture and inference live in the offscreen document.
 - No unbounded buffering. Every chunk is at most 8 s and the inference queue is bounded.
-- The captured tab always stays audible.
+- The captured tab always stays audible. The one exception is the 9 s delay for protected sound, which the viewer turns on.
 
 ## 2. Phase 0 results
 
@@ -89,7 +89,7 @@ The merged decoder is not used because it was 23% slower.
 
 ```text
 Browser tab --tabCapture--> OFFSCREEN DOCUMENT (reason: USER_MEDIA)
-  source --> destination                              pass-through, untouched
+  source --> delay worklet --> destination            on time, or 9 s late for protected sound if the viewer chose that
   source --> AudioWorklet (copy, batch ~32 ms) --port--> DSP/VAD WORKER
     Rust: downmix, high-pass, resample to 16 kHz, bounded buffer, chunker
     Silero VAD on ORT's WASM (CPU) backend, and FireRedVAD for singing that Silero misses
@@ -153,7 +153,7 @@ Offscreen documents only get `chrome.runtime`, so captions go through the servic
 - Language, task and special-token IDs, mel bins and layer counts come from the model's own config files. They differ between small and turbo.
 - Queue (`phrase-queue.ts`): one job runs at a time and at most one finished chunk waits. A newer finished chunk replaces the waiting one, which is reported as skipped.
 - Interim captions: about every 0.4 s the phrase so far is transcribed again from its start. This only uses spare time; a finished chunk cancels it. Only confident interim text is shown.
-- `auto` language: detect over the first few confident chunks, then lock. The popup shows the result and offers "re-detect".
+- `auto` language (`language-lock.ts`): Whisper's certainty, raised to the 8th power, is added up over all phrases. A language is locked once it has 2 points and 60% of all points. The popup shows the result and offers "Detect again".
 - Hallucination guards, all tunable: no-speech probability, average log-probability, repetition, words per second, and a list of known phantom phrases.
 - The previous chunk's tokens are used as context only when that chunk was confident. A tiny chunk such as "2." keeps the earlier context, because Whisper tends to copy it in place of the next sentence. Over five passes of an 8-minute audiobook, this and the timestamp rules cut word errors from 59 to 11. Joining several previous chunks was worse (35).
 
@@ -167,14 +167,7 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 
 ### Extension shell
 
-- Permissions: `tabCapture`, `offscreen`, `storage`, `unlimitedStorage`, `activeTab`, `scripting`; a `commands` shortcut. No host permissions for websites at install: pressing Start grants access to that tab only. Websites are optional host permissions, asked for one site at a time (see reading ahead below). The model host is listed only if its downloads require it.
-
-### Reading the sound ahead
-
-- A page script (`ahead-reader.ts`, in the page's own world, before its scripts) notes the sound a player hands to MediaSource, cuts it into pieces that decode on their own, and the engine captions them up to 30 s before they are heard. Captions are shown 0.5 s before their line, by the browser's own text track timing, also after a pause, a skip or a change of speed.
-- Formats: WebM with Opus (YouTube, `webm-sound.ts`) and fragmented MP4 with AAC (SoundCloud, hls.js and dash.js players, `mp4-sound.ts`). A buffer that holds the picture too is left alone. Encrypted sound (Spotify, Apple Music, Netflix) cannot be read, and live streams have only seconds ahead; those keep live captions, about 4 s late.
-- YouTube is read ahead from the manifest. Any other site is asked about once, the first time captions start there; once allowed, the page script is registered for it (`registerContentScripts`, world `MAIN`, `document_start`) and works from its next page on. Asking for all sites at install would bring the browser's "read and change all your data" warning.
-- Measured 2026-12-24 on 3 Jam-ALT songs (English, French, Spanish) as fragmented MP4 in an audio element, against the same file played as a plain audio source and captioned live: lines shown before they are sung 149 of 151 against 44 of 152; median 3.2 s early against 3.0 s late; wrong words 9.2% against 9.0%.
+- Permissions: `tabCapture`, `offscreen`, `storage`, `unlimitedStorage`, `activeTab`, `scripting`; a `commands` shortcut. No host permissions for websites at install: pressing Start grants access to that tab only. Websites are optional host permissions, asked for one site at a time, or all at once with a popup switch (see reading ahead below). The model host is listed only if its downloads require it.
 - Offscreen reason is `USER_MEDIA`. `AUDIO_PLAYBACK` closes the document after 30 s of silence.
 - The document stays alive between Stop and Start, so models are not recompiled.
 - The hot path is driven by audio events, never by timers or `requestAnimationFrame`.
@@ -183,6 +176,36 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 - Capture is stopped on every exit path, so the tab is never left muted.
 - The content script is injected with `chrome.scripting` on Start and again after a same-site page load. `activeTab` access ends when the tab moves to another site, so the popup then asks for Start again.
 - The content script is built as a classic script and the worklet as a separate file.
+
+### Reading the sound ahead
+
+- A page script (`ahead-reader.ts`, in the page's own world, before its scripts) notes the sound a player hands to MediaSource, cuts it into pieces that decode on their own, and the engine captions them up to 30 s before they are heard. Captions are shown 0.5 s before their line, by the browser's own text track timing, also after a pause, a skip or a change of speed.
+- Formats in MediaSource: WebM with Opus (YouTube, `webm-sound.ts`), fragmented MP4 with AAC (SoundCloud, hls.js and dash.js players, `mp4-sound.ts`) and MP3 (Deezer, `mp3-sound.ts`). MP3 carries no times of its own, so each part starts at the buffer's `timestampOffset`. A buffer that holds the picture too is left alone. Encrypted sound (Spotify, Apple Music, Netflix) cannot be read, and live streams have only seconds ahead; those keep live captions, about 4 s late.
+- Plain sound files (Audiomack, Bandcamp; MP3 and MP4 with AAC): the page asks the service worker for the file in byte ranges, about two minutes ahead of the player. It reads in order from the start, because an MP3 has no times of its own, and starts over after a skip back to a part it no longer keeps. Sound without a length, such as web radio, stays live. Such files often come from another site without CORS headers, so only the extension can read them, and only with access to every site. The popup switch "Read ahead on every site" asks for that. It is off by default.
+- Frames: the scripts run in every frame of YouTube and of allowed sites, because many players sit in one. A frame that loads after Start joins through `frame-starter.ts`. A frame shows only the captions read ahead for its own player; the page around it shows the live ones.
+- Which player: the one that plays, or before anything plays, the first one whose sound is known. Every frame chooses for itself, and the engine listens to one of them: the last one that started. A player that only loads cannot take over from one that plays, and a page whose sound was turned down sends it again when its player starts.
+- Players off the page: some sites play from an element that is not in the document, where captions could not find it. The page script moves it into a hidden `<earsight-media>` element.
+- YouTube is read ahead from the manifest. Any other site is asked about the first time captions start there, together with the sites of the frames in the page. Once allowed, the page script is registered for them (`registerContentScripts`, world `MAIN`, `document_start`) and works from the next page on. Asking for all sites at install would bring the browser's "read and change all your data" warning.
+- Measured 2026-12-24 on 3 Jam-ALT songs (English, French, Spanish) as fragmented MP4 in an audio element, against the same file played as a plain audio source and captioned live: lines shown before they are sung 149 of 151 against 44 of 152; median 3.2 s early against 3.0 s late; wrong words 9.2% against 9.0%.
+
+### Playing protected sound late (`delay-line.ts`, `delayed-captions.ts`)
+
+- Sound protected by DRM cannot be read ahead. The extension already plays the captured tab itself, so it can play it 9 s late and show the captions first. All tab sound passes the `delay` worklet, which plays it on time unless asked otherwise.
+- It is on only when the viewer turns on "Play protected music 9 s late" and the player that plays, unmuted, has DRM keys (`mediaKeys`). It is off by default, because the sound then starts 9 s after play and after each skip.
+- The delay follows the player. A pause holds the sound that is waiting, and a skip empties it. Leaving the page ends the delay. Other sound that keeps coming for half a second without a gap while the player is paused ends the delay too, so that the tab does not stay silent. Captions wait too, and appear 0.5 s before their sound comes out.
+- Why 9 s: measured 2026-12-24 on live captions of 3 Jam-ALT songs (152 lines, 80 captions). A finished caption was ready a median 5.8 s after its singing started, 90% within 8.2 s, the slowest after 9.6 s.
+
+| Delay | Finished lines in time |
+|---|---|
+| 4 s | 16% |
+| 6 s | 39% |
+| 8 s | 76% |
+| **9 s (used)** | 95% |
+| 10 s | 99% |
+
+- Live previews, counted in time when half the words are there, reach 59% at 4 s, 74% at 6 s and 96% at 9 s.
+- It also applies to protected video. The picture is not delayed, so it runs 9 s ahead of the sound.
+- In the browser test the first line came 4.0 s after play with the switch off, and 9.0 s with it on, as a finished sentence. It has not been tried on real Spotify.
 
 ### Overlay (`content.ts`)
 
@@ -197,7 +220,7 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 
 ### Popup
 
-Start/Stop, language, model, download progress, inference latency, dropped-chunk count, and errors that name the fix.
+Start/Stop, language, model, the switches "Read ahead on every site" and "Play protected music 9 s late", appearance, download progress, inference latency, dropped-chunk count, and errors that name the fix.
 
 ## 5. Phases
 
@@ -213,6 +236,6 @@ Start/Stop, language, model, download progress, inference latency, dropped-chunk
 
 - **Other GPUs.** Only an RTX 5080 has been measured. Turbo may be too slow or too large for ordinary laptops.
 - **Fullscreen and embedded players.** The top-layer approach works on test pages but has not been tried on real sites yet.
-- **Protected sites.** Tab capture does deliver audio from a Widevine-protected test stream in Chrome 159, so copy protection alone should not block Spotify's web player. Spotify itself still has to be checked with a logged-in account. Netflix and similar services are untested and not promised.
-- **Singing.** About a fifth of the sung words are still wrong or missing (20.5% on 24 Jam-ALT songs, 24 to 27% on fast and mixed-language songs), and heavily processed vocals are mostly missed. Melodic speech such as recitation has not been tested.
+- **Protected sites.** Tab capture does deliver audio from a Widevine-protected test stream in Chrome 159, so copy protection alone should not block Spotify's web player. Spotify itself still has to be checked with a logged-in account, also for the 9 s delay, which only starts when the extension can find the player on the page. Netflix and similar services are untested and not promised. With the delay on, their picture would run ahead of the sound.
+- **Singing.** About a fifth of the sung words are still wrong or missing (19.8% on 24 Jam-ALT songs in a test build, 2026-12-23; 24 to 27% on fast and mixed-language songs, 2026-12-22), and heavily processed vocals are mostly missed. Melodic speech such as recitation has not been tested.
 - **Memory.** ORT holds each model file in memory while building the session, on top of the peaks in section 2.

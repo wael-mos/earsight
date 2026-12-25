@@ -50,7 +50,12 @@ Muting the player also silences what Earsight hears. Lower your speakers instead
 | Other sites you allow, when their player can be read ahead | Just before the words are heard |
 | Everything else, including live streams | About 4 s after the words |
 
-Earsight asks once per site, or for all of them with **Read ahead on every site**. Copy-protected sound cannot be read ahead. For that, **Play protected music 9 s late** delays the sound so that the captions come first.
+The first time you start captions on another site, Chrome asks whether Earsight may read it. If you allow it, reload the page to get captions ahead.
+
+Two switches in the popup cover more sites. Both are off at first.
+
+- **Read ahead on every site** allows all sites at once. Sites that play plain sound files, such as Audiomack and Bandcamp, need it.
+- **Play protected music 9 s late** is for copy-protected sound, as on Spotify, which cannot be read ahead. Captions then come before the singing, but the sound starts 9 s after play and after each skip. In a protected video the picture is not delayed, so it runs ahead of the sound. This has not been tried on Spotify itself yet.
 
 ## How well it works
 
@@ -59,10 +64,12 @@ Wrong words in the whole recording, measured on an RTX 5080:
 | Recordings | Wrong words |
 |---|---|
 | An 8-minute English audiobook clip | 1 in 1,194 |
-| 81 speech clips in 9 languages, clean, noisy and with music | 5.8% |
-| 144 further speech clips | 7.6% |
-| 24 songs from Jam-ALT, language found automatically | 20.5% |
+| 81 speech clips in 9 languages, clean, noisy and with music | 5.7% |
+| 144 further speech clips | 7.5% |
+| 24 songs from Jam-ALT, language found automatically | 19.8% |
 | 17 fast rap, pop and mixed-language songs | 24 to 27% |
+
+The speech clips and the Jam-ALT songs were measured in a test build on 2026-12-23. The last row is from the day before, with a slightly older build.
 
 So clear speech is close to exact, and in songs about one word in five is still wrong or missing. Heavily processed vocals, such as the vocal chops in Fred again.. songs, are mostly missed.
 
@@ -102,7 +109,7 @@ cd extension && bun run e2e
 cd extension && bun run accuracy cohere fp16 chrome
 ```
 
-`bun run accuracy` captions an 8-minute English audiobook clip and a short French one. It lists the words it got wrong, the time per caption and the peak memory. `bun run e2e` captions a speech clip through real tab capture, then restarts the browser to check that the models are kept. Both use the models downloaded by `bun run models` and a temporary profile that is deleted afterwards. Test browsers start without a window; `e2e` needs the browser's sound, the other tests run muted. Both use the graphics card heavily.
+`bun run accuracy` captions an 8-minute English audiobook clip and a short French one. It lists the words it got wrong, the time per caption and the peak memory. `bun run e2e` captions a speech clip through real tab capture, then restarts the browser to check that the models are kept. It also checks captions read ahead and the delay for protected sound. Both use the models downloaded by `bun run models` and a temporary profile that is deleted afterwards. Test browsers start without a window; `e2e` needs the browser's sound, the other tests run muted. Both use the graphics card heavily.
 
 ## Licenses
 
