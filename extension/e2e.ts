@@ -16,6 +16,7 @@ const MODEL_FOLDERS: Record<string, string> = {
   'onnx-community/whisper-large-v3-turbo': 'turbo',
 };
 const PORT = 47617;
+const SITE = `http://127.0.0.1:${PORT}`;
 const EXPECTED = ['bonsoir', 'merci', 'soir', 'musique', 'commencer', 'minutes', 'profitez', 'concert'];
 const CLIP = join(import.meta.dirname, 'fixtures/speech-fr.wav');
 const SCREENSHOTS = join(import.meta.dirname, 'dist-e2e-screenshots');
@@ -81,14 +82,14 @@ source.addEventListener('sourceopen', async () => {
 clip.src = URL.createObjectURL(source);
 </script>`;
 
-// The first half minute of an MP3 from an audio element that is not on the page, as Deezer plays: parts of 60 KiB that
-// cut frames in two, placed by the browser one after another.
-const AHEAD_MP3_PAGE = `<!doctype html><title>ahead mp3</title><script type="module">
+// An MP3 from an audio element that is not on the page, as Deezer plays: parts of 60 KiB that cut frames in two, placed
+// by the browser one after another.
+const aheadMp3Page = (address: string) => `<!doctype html><title>ahead mp3</title><script type="module">
 const clip = (globalThis.clip = new Audio());
 const source = new MediaSource();
 source.addEventListener('sourceopen', async () => {
   const buffer = source.addSourceBuffer('audio/mpeg');
-  const bytes = new Uint8Array(await (await fetch('/clip.mp3')).arrayBuffer());
+  const bytes = new Uint8Array(await (await fetch('${address}')).arrayBuffer());
   for (let at = 0; at < bytes.length; at += 61440) {
     buffer.appendBuffer(bytes.subarray(at, at + 61440));
     await new Promise((resolve) => buffer.addEventListener('updateend', resolve, { once: true }));
@@ -96,6 +97,24 @@ source.addEventListener('sourceopen', async () => {
   source.endOfStream();
 });
 clip.src = URL.createObjectURL(source);
+</script>`;
+
+// Tracks that each play from a new audio element off the page. The one before is only paused.
+const AHEAD_TRACKS_PAGE = `<!doctype html><title>ahead tracks</title><script>
+globalThis.playTrack = async (type, address) => {
+  globalThis.clip?.pause();
+  const clip = (globalThis.clip = new Audio());
+  const source = new MediaSource();
+  source.addEventListener('sourceopen', async () => {
+    const buffer = source.addSourceBuffer(type);
+    const bytes = await (await fetch(address)).arrayBuffer();
+    buffer.addEventListener('updateend', () => source.endOfStream(), { once: true });
+    buffer.appendBuffer(bytes);
+  });
+  clip.src = URL.createObjectURL(source);
+  await clip.play();
+  return clip.src;
+};
 </script>`;
 
 // The clip from a player with DRM keys, as Spotify's has: its sound cannot be read ahead, so it is played late.
@@ -107,16 +126,16 @@ globalThis.keysReady = true;
 </script>`;
 
 // A plain MP3 file in an audio element that is not on the page, as Bandcamp and Audiomack play their songs.
-const AHEAD_FILE_PAGE = `<!doctype html><title>ahead file</title><script>
+const aheadFilePage = (address: string) => `<!doctype html><title>ahead file</title><script>
 const clip = (globalThis.clip = new Audio());
-clip.src = '/clip.mp3';
+clip.src = '${address}';
 </script>`;
 
-// The MP4 player in a frame that appears after captions started, as Freefy shows its YouTube player.
+// Players in frames that appear after captions started, as Freefy shows its YouTube player.
 const AHEAD_FRAME_PAGE = `<!doctype html><title>ahead frame</title><body><script>
-globalThis.addPlayer = () => new Promise((resolve) => {
+globalThis.addPlayer = (path) => new Promise((resolve) => {
   const frame = document.createElement('iframe');
-  frame.src = '/ahead-mp4';
+  frame.src = path;
   frame.onload = () => resolve((globalThis.clip = frame.contentWindow.clip) !== undefined);
   document.body.append(frame);
 });
@@ -127,24 +146,34 @@ interface EngineEvent {
   at: number;
   caption?: { text: string; latencyMs: number };
   preview?: { text: string; latencyMs: number };
+  stream?: string;
   startSeconds?: number;
   event?: { caption?: { text: string } };
 }
 
 const clip = await readFile(CLIP);
 const clipMp4 = await readFile(join(import.meta.dirname, 'fixtures/speech-fr.m4a'));
-const clipMp3 = (await readFile(join(import.meta.dirname, 'fixtures/sun-tzu.mp3'))).subarray(0, 260_000);
+/** 8,000 bytes a second. */
+const speechMp3 = await readFile(join(import.meta.dirname, 'fixtures/sun-tzu.mp3'));
 const PAGES: Record<string, [string, string | Buffer]> = {
   '/clip.wav': ['audio/wav', clip],
   '/clip.m4a': ['audio/mp4', clipMp4],
   '/ahead': ['text/html', AHEAD_PAGE],
   '/ahead-mp4': ['text/html', AHEAD_MP4_PAGE],
-  '/clip.mp3': ['audio/mpeg', clipMp3],
-  '/ahead-mp3': ['text/html', AHEAD_MP3_PAGE],
+  '/clip.mp3': ['audio/mpeg', speechMp3.subarray(0, 260_000)],
+  '/clip-90s.mp3': ['audio/mpeg', speechMp3.subarray(0, 720_000)],
+  '/long.mp3': ['audio/mpeg', Buffer.concat(Array<Buffer>(5).fill(speechMp3))],
+  '/ahead-mp3': ['text/html', aheadMp3Page('/clip.mp3')],
+  '/ahead-mp3-90s': ['text/html', aheadMp3Page('/clip-90s.mp3')],
+  '/ahead-tracks': ['text/html', AHEAD_TRACKS_PAGE],
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
-  '/ahead-file': ['text/html', AHEAD_FILE_PAGE],
+  '/ahead-two-frames': ['text/html', AHEAD_FRAME_PAGE],
+  '/ahead-file': ['text/html', aheadFilePage('/clip.mp3')],
+  '/ahead-file-long': ['text/html', aheadFilePage('/long.mp3')],
   '/delay': ['text/html', DELAY_PAGE],
   '/delay-late': ['text/html', DELAY_PAGE],
+  '/delay-paused': ['text/html', DELAY_PAGE],
+  '/delay-playing': ['text/html', DELAY_PAGE],
 };
 let modelRequests = 0;
 const server = createServer(async (request, response) => {
@@ -159,7 +188,16 @@ const server = createServer(async (request, response) => {
   }
   const [type, body] = PAGES[request.url ?? ''] ?? ['text/html', PAGE];
   response.setHeader('Content-Type', type);
-  response.end(body);
+  // Without ranges, Chrome cannot skip in a file it has not downloaded yet.
+  response.setHeader('Accept-Ranges', 'bytes');
+  const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '') ?? [];
+  if (from === undefined || Number(from) >= body.length) {
+    response.end(body);
+    return;
+  }
+  const end = Math.min(to ? Number(to) + 1 : Infinity, body.length);
+  response.writeHead(206, { 'Content-Range': `bytes ${from}-${end - 1}/${body.length}` });
+  response.end(body.slice(Number(from), end));
 });
 await new Promise<void>((resolve) => server.listen(PORT, '127.0.0.1', resolve));
 
@@ -192,13 +230,21 @@ async function openPage(url: string) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? 'evaluation failed');
     return result.value;
   };
-  const ready = `location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`;
-  const deadline = Date.now() + 10_000;
-  while (!(await evaluate<boolean>(ready).catch(() => false))) {
-    if (Date.now() > deadline) throw new Error(`page did not load: ${url}`);
-  }
-  return Object.assign(evaluate, { screenshot });
+  const loaded = async (address: string) => {
+    const ready = `location.href === ${JSON.stringify(address)} && document.readyState === 'complete'`;
+    const deadline = Date.now() + 10_000;
+    while (!(await evaluate<boolean>(ready).catch(() => false))) {
+      if (Date.now() > deadline) throw new Error(`page did not load: ${address}`);
+    }
+  };
+  const goTo = async (address: string) => {
+    await browser.send('Page.navigate', { url: address }, sessionId);
+    await loaded(address);
+  };
+  await loaded(url);
+  return Object.assign(evaluate, { screenshot, goTo });
 }
+type Page = Awaited<ReturnType<typeof openPage>>;
 
 const OVERLAY_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('.panel')?.textContent).join('')`;
 
@@ -207,7 +253,7 @@ async function startCaptions(path = '/', settings: Record<string, unknown> = {})
     await browser.send('Extensions.loadUnpacked', { path: EXTENSION });
     loadedIn = browser;
   }
-  const address = `http://127.0.0.1:${PORT}${path}`;
+  const address = SITE + path;
   const page = await openPage(address);
   const popup = await openPage(`chrome-extension://${id}/popup.html`);
 
@@ -231,59 +277,152 @@ async function startCaptions(path = '/', settings: Record<string, unknown> = {})
   return { page, popup };
 }
 
+/** Waits until this many lines are captioned ahead, and returns them in the order of their sound. */
+async function linesAhead(popup: Page, count: number, fits: (line: EngineEvent) => boolean = () => true) {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const events = await popup<EngineEvent[]>('events');
+    const lines = events.filter((event) => event.type === 'upcoming' && fits(event));
+    if (lines.length >= count) return lines.sort((a, b) => a.startSeconds! - b.startSeconds!);
+    if (Date.now() > deadline) {
+      const seen = events
+        .filter(({ type }) => type !== 'downloading')
+        .map(({ type, stream = '', startSeconds }) => `${type} ${stream.slice(-4)} ${startSeconds?.toFixed(1) ?? ''}`.trim());
+      throw new Error(`${lines.length} of ${count} lines were captioned ahead; seen: ${seen.join(', ')}`);
+    }
+  }
+}
+const isOf = (stream: string) => (line: EngineEvent) => line.stream === stream;
+
+/** What is on screen once the clip has played this long from this position. */
+const shownAfter = (page: Page, position: number, seconds: number, overlayText = OVERLAY_TEXT) => page<string>(`(async () => {
+  clip.currentTime = ${position};
+  await clip.play();
+  await new Promise((resolve) => { clip.ontimeupdate = () => { if (clip.currentTime > ${position + seconds}) resolve(); }; });
+  clip.pause();
+  return ${overlayText};
+})()`);
+
 /** Sound that is already downloaded has to be captioned before it is heard, and shown when the video gets there. */
 async function checkAhead(path: string, { inFrame = false } = {}) {
   const { page, popup } = await startCaptions(path);
-  if (inFrame && !(await page<boolean>('addPlayer()'))) throw new Error('the player frame did not load');
+  if (inFrame && !(await page<boolean>(`addPlayer('/ahead-mp4')`))) throw new Error('the player frame did not load');
   const overlayText = inFrame ? OVERLAY_TEXT.replace('document.', `document.querySelector('iframe').contentDocument.`) : OVERLAY_TEXT;
-  const read = () => popup<EngineEvent[]>('events');
-  const upcoming = async () => (await read()).filter(({ type }) => type === 'upcoming');
-  const deadline = Date.now() + 30_000;
-  while ((await upcoming()).length < 3) {
-    if (Date.now() > deadline) throw new Error(`nothing was captioned ahead: ${JSON.stringify(await read()).slice(0, 600)}`);
-  }
+  const lines = await linesAhead(popup, 3);
   if (await page<string>(overlayText)) throw new Error('a caption was shown before its time');
-  const lines = (await upcoming()).sort((a, b) => a.startSeconds! - b.startSeconds!);
   console.log(lines.map(({ startSeconds, event }) => `${startSeconds!.toFixed(1)} s: ${event?.caption?.text}`).join('\n'));
-  const shownAfter = (position: number, seconds: number) => page<string>(`(async () => {
-    clip.currentTime = ${position};
-    await clip.play();
-    await new Promise((resolve) => { clip.ontimeupdate = () => { if (clip.currentTime > ${position + seconds}) resolve(); }; });
-    clip.pause();
-    return ${overlayText};
-  })()`);
-  const first = await shownAfter(0, lines[0]!.startSeconds! + 1);
+  const first = await shownAfter(page, 0, lines[0]!.startSeconds! + 1, overlayText);
   if (!first.includes(lines[0]!.event!.caption!.text)) throw new Error(`the first line was not shown in time: ${first}`);
   const later = lines.at(-1)!;
-  const skipped = await shownAfter(later.startSeconds! + 0.5, 1);
+  const skipped = await shownAfter(page, later.startSeconds! + 0.5, 1, overlayText);
   if (!skipped.includes(later.event!.caption!.text)) throw new Error(`nothing was shown after a skip: ${skipped}`);
-  const live = (await read()).filter(({ type }) => type === 'caption' || type === 'preview' || type === 'error');
+  const live = (await popup<EngineEvent[]>('events')).filter(({ type }) => type === 'caption' || type === 'preview' || type === 'error');
   if (live.length > 0) throw new Error(`the sound was also captioned live: ${JSON.stringify(live).slice(0, 400)}`);
   console.log(`AHEAD OK (${path}): ${lines.length} lines before playing, shown in time, also after a skip`);
   await stopCaptions(popup);
 }
 
+/** Some players play each track from a new element. Captions have to move on to it from the one that is paused. */
+async function checkNextTrack() {
+  const { page, popup } = await startCaptions('/ahead-tracks');
+  const first = await page<string>(`playTrack('audio/mp4; codecs="mp4a.40.2"', '/clip.m4a')`);
+  await linesAhead(popup, 1, isOf(first));
+  const second = await page<string>(`playTrack('audio/mpeg', '/clip.mp3')`);
+  const line = (await linesAhead(popup, 1, isOf(second)))[0]!;
+  const shown = await shownAfter(page, line.startSeconds!, 1);
+  if (!shown.includes(line.event!.caption!.text)) throw new Error(`the second track's line was not shown: ${shown}`);
+  console.log(`NEXT TRACK OK: ${line.event!.caption!.text}`);
+  await stopCaptions(popup);
+}
+
+/** What is read ahead for the player that plays must not end when a player in another frame loads or is gone. */
+async function checkTwoFrames() {
+  const { page, popup } = await startCaptions('/ahead-two-frames');
+  await page(`addPlayer('/ahead-mp4').then(() => clip.play()).then(() => clip.pause())`);
+  await linesAhead(popup, 1, isOf(await page<string>('clip.src')));
+  await page(`addPlayer('/ahead-mp3-90s').then(() => clip.play())`);
+  const isOfSecond = isOf(await page<string>('clip.src'));
+  await linesAhead(popup, 1, isOfSecond);
+  await page(`globalThis.second = clip; addPlayer('/ahead-mp4')`);
+  const third = await page<string>('clip.src');
+  await popup(`new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error('a player that only loads was not refused')), 10000);
+    const check = (m) => { if (m.type === 'ahead-refused' && m.stream === ${JSON.stringify(third)}) resolve(true); };
+    events.forEach(check);
+    chrome.runtime.onMessage.addListener(check);
+  })`);
+  // The first player goes on to sound that cannot be read ahead.
+  await page(`new Promise((resolve) => {
+    second.pause();
+    const first = document.querySelector('iframe').contentWindow.clip;
+    first.onloadedmetadata = () => resolve(true);
+    first.src = '/clip.wav';
+  })`);
+  // The first half minute was handed over at once, so only later lines show that reading ahead goes on.
+  await page(`second.currentTime = 20; undefined`);
+  const line = (await linesAhead(popup, 1, (line) => isOfSecond(line) && line.startSeconds! > 40))[0]!;
+  console.log(`TWO FRAMES OK: ${line.startSeconds!.toFixed(1)} s: ${line.event?.caption?.text}`);
+  await stopCaptions(popup);
+}
+
+/** Of a file too long to keep whole, the part the viewer skips to has to be read ahead, and then the player's next file. */
+async function checkLongFile() {
+  const { page, popup } = await startCaptions('/ahead-file-long');
+  await linesAhead(popup, 3);
+  await page(`clip.currentTime = 60; undefined`);
+  const lines = await linesAhead(popup, 2, ({ startSeconds }) => startSeconds! >= 60);
+  await page(`clip.src = '/clip-90s.mp3'; clip.play()`);
+  await linesAhead(popup, 1, isOf(`${SITE}/clip-90s.mp3`));
+  console.log(`LONG FILE OK: ${lines.map(({ startSeconds }) => `${startSeconds!.toFixed(1)} s`).join(', ')}, and the next file`);
+  await stopCaptions(popup);
+}
+
+/** Each check has a page of its own: captions start on the first tab with that address. */
+async function startProtected(path: string, playProtectedLate: boolean) {
+  const { page, popup } = await startCaptions(path, { playProtectedLate });
+  if (!(await page<boolean>('globalThis.keysReady === true'))) throw new Error('the player got no DRM keys');
+  return { page, popup };
+}
+
+/** Plays the clip and returns its first line on screen, and how many seconds after play it came. */
+async function firstLine(page: Page) {
+  const playedAt = await page<number>('clip.play().then(() => Date.now())');
+  while (Date.now() - playedAt < 14_000) {
+    const text = await page<string>(OVERLAY_TEXT);
+    if (text.toLowerCase().includes('bonsoir')) return { text, after: (Date.now() - playedAt) / 1000 };
+  }
+  throw new Error('the first line was not shown within 14 s of play');
+}
+
 /** Protected sound is played 9 s late when the viewer asks for it, so its first line waits for it instead of coming live. */
 async function checkDelay(playLate: boolean) {
-  // Each check has a page of its own: captions start on the first tab with that address.
-  const { page, popup } = await startCaptions(playLate ? '/delay-late' : '/delay', { playProtectedLate: playLate });
-  if (!(await page<boolean>('globalThis.keysReady === true'))) throw new Error('the player got no DRM keys');
-  const playedAt = await page<number>('clip.play().then(() => Date.now())');
-  let shownAfter: number | undefined;
-  let text = '';
-  while (Date.now() - playedAt < 14_000 && !text) {
-    text = await page<string>(OVERLAY_TEXT);
-    shownAfter = (Date.now() - playedAt) / 1000;
-  }
-  if (!text.toLowerCase().includes('bonsoir')) throw new Error(`nothing was shown while the sound was played late: ${text}`);
+  const { page, popup } = await startProtected(playLate ? '/delay-late' : '/delay', playLate);
+  const { text, after } = await firstLine(page);
   const [earliest, latest] = playLate ? [7.5, 11] : [0, 5];
-  if (shownAfter! < earliest || shownAfter! > latest) throw new Error(`the first line came ${shownAfter!.toFixed(1)} s after play, playing late: ${playLate}`);
-  console.log(`DELAY OK (${playLate ? 'on' : 'off'}): the first line came ${shownAfter!.toFixed(1)} s after play: ${text}`);
+  if (after < earliest || after > latest) throw new Error(`the first line came ${after.toFixed(1)} s after play, playing late: ${playLate}`);
+  console.log(`DELAY OK (${playLate ? 'on' : 'off'}): the first line came ${after.toFixed(1)} s after play: ${text}`);
+  await stopCaptions(popup);
+}
+
+/** The sound of the next page must not wait for the protected player of the page before it. */
+async function checkLeaving(player: 'paused' | 'playing') {
+  const { page, popup } = await startProtected(`/delay-${player}`, true);
+  // It plays silently, so that none of its words can show up on the next page.
+  await page(`new Promise((resolve) => {
+    clip.volume = 0;
+    clip.ontimeupdate = () => { if (clip.currentTime > 1) resolve(true); };
+    clip.play();
+  })`);
+  if (player === 'paused') await page('new Promise((resolve) => { clip.onpause = () => resolve(true); clip.pause(); })');
+  await page.goTo(`${SITE}/after-${player}`);
+  const { text, after } = await firstLine(page);
+  if (after > 5) throw new Error(`after leaving a ${player} protected player, the first line came ${after.toFixed(1)} s after play`);
+  console.log(`LEAVING OK (${player}): the first line came ${after.toFixed(1)} s after play: ${text}`);
   await stopCaptions(popup);
 }
 
 /** As the popup and the shortcut do: a start while captions run would drop the new tab's first events. */
-function stopCaptions(popup: Awaited<ReturnType<typeof startCaptions>>['popup']) {
+function stopCaptions(popup: Page) {
   return popup(`new Promise((resolve, reject) => {
     setTimeout(() => reject(new Error('captions did not stop')), 30000);
     chrome.runtime.onMessage.addListener((m) => { if (m.type === 'stopped' || m.type === 'error') resolve(true); });
@@ -355,8 +494,13 @@ try {
   await checkAhead('/ahead-mp3');
   await checkAhead('/ahead-frame', { inFrame: true });
   await checkAhead('/ahead-file');
+  await checkNextTrack();
+  await checkTwoFrames();
+  await checkLongFile();
   await checkDelay(false);
   await checkDelay(true);
+  await checkLeaving('paused');
+  await checkLeaving('playing');
 } finally {
   await browser.quit();
   await browser.deleteProfile();

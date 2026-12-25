@@ -1,7 +1,6 @@
 import { AheadFeeder } from './ahead-feeder.ts';
 import type { SoundDelay } from './delay-line.ts';
-import type { ReaderMessage } from './ahead-reader.ts';
-import type { BackgroundCommand, EngineCommand, EngineEvent, FileSound, Message } from './messages.ts';
+import type { BackgroundCommand, EngineCommand, EngineEvent, FilePart, FileReply, Message } from './messages.ts';
 import { Overlay } from './overlay.ts';
 import { loadSettings, onSettingsChanged } from './settings.ts';
 import { adapterFor } from './site-adapters.ts';
@@ -30,23 +29,15 @@ const isFrame = window !== window.top;
 
 let feeder: AheadFeeder | undefined;
 /** The file usually comes from another site, which only the extension may read. */
-function readFile(url: string, deliver: (message: ReaderMessage) => void): void {
-  const port = chrome.runtime.connect({ name: 'ahead-file' });
-  port.onMessage.addListener((message: FileSound) => {
-    if ('piece' in message) {
-      const { init, bytes, startSeconds, endSeconds } = message.piece;
-      const piece = { init: Uint8Array.fromBase64(init), bytes: Uint8Array.fromBase64(bytes), startSeconds, endSeconds };
-      return deliver({ earsight: 'sound', stream: url, piece });
-    }
-    port.disconnect();
-    if ('end' in message) deliver({ earsight: 'end', stream: url });
-    else console.warn('Earsight cannot read this sound file ahead.', message.error);
-  });
-  port.postMessage({ url });
+async function readRange(url: string, start: number, length: number): Promise<FilePart> {
+  const command: BackgroundCommand = { target: 'background', type: 'read-file', url, start, length };
+  const reply = await chrome.runtime.sendMessage<BackgroundCommand, FileReply>(command);
+  if (!reply.ok) throw new Error(reply.message);
+  return reply.part;
 }
 
 function listen(): void {
-  feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds), readFile);
+  feeder ??= new AheadFeeder(tellEngine, (upcoming, seconds) => void showAhead(upcoming, seconds), readRange);
   feeder.start();
   void followProtectedSound();
 }
@@ -92,6 +83,11 @@ async function followProtectedSound(): Promise<void> {
       { capture: true },
     );
   }
+  // The engine outlives the page, and would go on delaying the sound of the next one.
+  window.addEventListener('pagehide', () => tellDelay('off'));
+  window.addEventListener('pageshow', ({ persisted }) => {
+    if (persisted && feeder) delayPlayingSound();
+  });
 }
 /** The page that is captioned may be closing, or the extension may have been updated. */
 const tellEngine = (command: EngineCommand) => void chrome.runtime.sendMessage(command).catch(() => undefined);
@@ -104,6 +100,7 @@ async function showAhead(event: Upcoming['event'], seconds: number): Promise<voi
 
 async function show(event: EngineEvent): Promise<void> {
   if (event.type === 'upcoming') return feeder?.onUpcoming(event);
+  if (event.type === 'ahead-refused') return feeder?.onRefused(event);
   if (event.type === 'stopped') {
     feeder?.stop();
     if (problemShown) setTimeout(() => void close(), PROBLEM_VISIBLE_MS);

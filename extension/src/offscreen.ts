@@ -1,4 +1,4 @@
-import { AheadListener } from './ahead-listener.ts';
+import { AheadListener, mayTakeOver } from './ahead-listener.ts';
 import type { LoadedModels } from './caption-models.ts';
 import { isUnusable, judge, losesWords, wordsAfter } from './caption-quality.ts';
 import { Captioner } from './captioner.ts';
@@ -9,6 +9,7 @@ import {
   describeError,
   epochNow,
   type AheadCommand,
+  type AheadSound,
   type EngineCommand,
   type EngineEvent,
   type EngineSettings,
@@ -189,16 +190,38 @@ class Session {
   /** The page of the tab hands over sound that has not been played yet. */
   async hearAhead(command: AheadCommand): Promise<void> {
     if (!this.listening) return;
-    if (command.type === 'ahead-pause') return this.ahead?.pause();
-    if (command.type === 'ahead-end') return this.ahead?.end();
-    if (this.ahead?.stream !== command.stream) {
-      await this.ahead?.close();
-      this.ahead = new AheadListener(command.stream, this.newCaptioner(), voices, publish, {
-        withModels,
-        failed: (error) => this.fail(error),
-      });
+    if (command.type === 'ahead-sound' && this.ahead?.stream !== command.stream) await this.takeOver(command);
+    if (this.ahead?.stream !== command.stream) return;
+    switch (command.type) {
+      case 'ahead-sound':
+        return this.ahead.hear(command);
+      case 'ahead-playing':
+        this.ahead.playing = command.playing;
+        return;
+      case 'ahead-pause':
+        return this.ahead.pause();
+      case 'ahead-end':
+        return this.ahead.end();
     }
-    this.ahead.hear(command);
+  }
+
+  /** Moves on to the player this sound belongs to, if it may. The page of the other one is told. */
+  private async takeOver(sound: AheadSound): Promise<void> {
+    const refuse = ({ stream, playing }: Pick<AheadSound, 'stream' | 'playing'>) =>
+      publish({ target: 'ui', type: 'ahead-refused', stream, playing });
+    if (this.ahead) {
+      if (!mayTakeOver(sound, this.ahead)) {
+        // Its page is told once, not for every piece.
+        if (!sound.continues) refuse(sound);
+        return;
+      }
+      refuse(this.ahead);
+      await this.ahead.close();
+    }
+    this.ahead = new AheadListener(sound.stream, this.newCaptioner(), voices, publish, {
+      withModels,
+      failed: (error) => this.fail(error),
+    });
   }
 
   private newCaptioner(): Captioner {

@@ -10,6 +10,12 @@ export type SoundDelay = 'off' | 'playing' | 'paused' | 'seeking';
 /** One render quantum of the audio thread. */
 const BLOCK_FRAMES = 128;
 
+/** A paused player sends exact silence after a short tail, so louder sound that lasts this long is not its own. */
+const AUDIBLE_PEAK = 0.001;
+const OTHER_SOUND_SECONDS = 0.5;
+
+const isAudible = (sample: number) => Math.abs(sample) > AUDIBLE_PEAK;
+
 /**
  * Holds the captured sound back before it reaches the speakers. It has room for exactly the delay, so it never grows.
  * Each block keeps the time it came in, so that captions can be shown when their sound comes out.
@@ -22,17 +28,22 @@ export class DelayLine {
   private first = 0;
   private count = 0;
   private state: SoundDelay = 'off';
+  private readonly otherSoundBlocks: number;
+  /** Blocks of sound in a row while the player is paused. */
+  private audibleBlocks = 0;
 
   constructor(sampleRate: number, seconds = SOUND_DELAY_SECONDS) {
     this.capacity = Math.ceil((seconds * sampleRate) / BLOCK_FRAMES);
     this.left = new Float32Array(this.capacity * BLOCK_FRAMES);
     this.right = new Float32Array(this.capacity * BLOCK_FRAMES);
     this.times = new Float64Array(this.capacity);
+    this.otherSoundBlocks = Math.ceil((OTHER_SOUND_SECONDS * sampleRate) / BLOCK_FRAMES);
   }
 
   set(state: SoundDelay): void {
     if (state === 'off' || state === 'seeking') this.count = 0;
     this.state = state === 'seeking' ? 'playing' : state;
+    this.audibleBlocks = 0;
   }
 
   /**
@@ -40,6 +51,11 @@ export class DelayLine {
    * the played block came in, or undefined when nothing is played yet. Without a delay the block goes straight out.
    */
   process(inLeft: Float32Array, inRight: Float32Array, time: number, outLeft: Float32Array, outRight: Float32Array): number | undefined {
+    if (this.state === 'paused') {
+      this.audibleBlocks = inLeft.some(isAudible) || inRight.some(isAudible) ? this.audibleBlocks + 1 : 0;
+      // Something else plays in the tab, which must never stay silent.
+      if (this.audibleBlocks >= this.otherSoundBlocks) this.set('off');
+    }
     if (this.state === 'off' || inLeft.length !== BLOCK_FRAMES) {
       outLeft.set(inLeft);
       outRight.set(inRight);

@@ -62,9 +62,12 @@ function note(buffer: SourceBuffer, action: (sound: { stream: string; parser: Pa
 const streamUrls = new Set<string>();
 const fileUrls = new Set<string>();
 
+/** Just after a player got a new `src`, its `currentSrc` is still the one before. */
+const addressOf = (media: HTMLMediaElement) => media.src || media.currentSrc;
+
 /** Bandcamp and Audiomack play plain files, which are read from the same address by the extension. */
 function noteFile(media: HTMLMediaElement): void {
-  const url = media.currentSrc || media.src;
+  const url = addressOf(media);
   if (!/^https?:/.test(url) || fileUrls.has(url)) return;
   fileUrls.add(url);
   tell({ earsight: 'file', stream: url });
@@ -87,7 +90,7 @@ let holder: HTMLElement | undefined;
  * it. It is kept in a hidden holder instead, which changes nothing that is seen or heard.
  */
 function keepOnPage(media: HTMLMediaElement): void {
-  if (media.isConnected || !(streamUrls.has(media.src) || fileUrls.has(media.currentSrc || media.src))) return;
+  if (media.isConnected || !(streamUrls.has(media.src) || fileUrls.has(addressOf(media)))) return;
   if (!holder?.isConnected) {
     holder = document.createElement('earsight-media');
     holder.hidden = true;
@@ -96,10 +99,22 @@ function keepOnPage(media: HTMLMediaElement): void {
   holder.append(media);
 }
 
-function follow(media: HTMLMediaElement): void {
+/**
+ * Some sites make a new player for each track, and the old ones would be kept for as long as the page is open. One that
+ * is used again is put back when it plays.
+ */
+function releaseOthers(media: HTMLMediaElement): void {
+  for (const other of holder?.querySelectorAll<HTMLMediaElement>('video, audio') ?? []) {
+    if (other !== media && (other.paused || other.ended)) other.remove();
+  }
+}
+
+function follow(media: HTMLMediaElement, starts = false): void {
   try {
     noteFile(media);
     keepOnPage(media);
+    // A silent moving picture does not take the place of a song.
+    if (starts && !media.muted) releaseOthers(media);
   } catch (error) {
     console.warn('Earsight cannot follow this player.', error);
   }
@@ -117,7 +132,7 @@ Object.defineProperty(HTMLMediaElement.prototype, 'src', {
 const { play } = HTMLMediaElement.prototype;
 HTMLMediaElement.prototype.play = function () {
   const playing = play.call(this);
-  follow(this);
+  follow(this, true);
   return playing;
 };
 

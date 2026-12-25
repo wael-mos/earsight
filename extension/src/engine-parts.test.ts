@@ -452,6 +452,30 @@ describe('DelayLine', () => {
     for (let n = 8; n <= 12; n++) expect(run(line, n).played).toBeUndefined();
     expect(run(line, 13).played).toBe(8);
   });
+
+  test('plays other sound on time when it keeps coming while the player is paused', () => {
+    const line = new DelayLine(1280, 0.5);
+    line.set('playing');
+    for (let n = 1; n <= 5; n++) run(line, n);
+    line.set('paused');
+    for (let n = 6; n <= 9; n++) expect(run(line, n)).toEqual({ played: undefined, left: 0, right: 0 });
+    for (let n = 10; n <= 12; n++) expect(run(line, n)).toEqual({ played: n, left: n, right: -n });
+    line.set('playing');
+    for (let n = 13; n <= 17; n++) expect(run(line, n).played).toBeUndefined();
+    expect(run(line, 18).played).toBe(13);
+  });
+
+  test('keeps waiting when only short sounds come while the player is paused', () => {
+    const line = new DelayLine(1280, 0.5);
+    line.set('playing');
+    for (let n = 1; n <= 5; n++) run(line, n);
+    line.set('paused');
+    for (const value of [1, 1, 1, 1, 0, 1, 1, 1, 1, 0]) {
+      expect(run(line, value)).toEqual({ played: undefined, left: 0, right: 0 });
+    }
+    line.set('playing');
+    expect(run(line, 6)).toEqual({ played: 1, left: 1, right: -1 });
+  });
 });
 
 describe('DelayedCaptions', () => {

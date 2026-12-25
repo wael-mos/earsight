@@ -23,6 +23,7 @@ export function nextState(state: EngineState, event: EngineEvent): EngineState {
       return { ...state, phase: 'listening' };
     case 'preview':
     case 'upcoming':
+    case 'ahead-refused':
       return state;
     case 'caption':
       return { ...state, latencyMs: event.caption.latencyMs };

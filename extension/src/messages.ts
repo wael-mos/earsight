@@ -15,38 +15,52 @@ export type EngineCommand =
   | { target: 'engine'; type: 'redetect' }
   | { target: 'engine'; type: 'stop' };
 
-/** A piece of a video's sound that the page has downloaded, in WebM, with its bytes in Base64. */
+/** A piece of a video's sound that the page has downloaded, in WebM, MP4, ADTS AAC or MP3, with its bytes in Base64. */
 export interface AheadSound {
   /** Which video this belongs to. */
   stream: string;
   init: string;
   bytes: string;
   startSeconds: number;
+  /** Whether its player plays, and does not only load. */
+  playing: boolean;
   /** Whether it follows the piece sent before it. */
   continues: boolean;
   /** The piece before this one in the video, if it is known and was not just sent. */
   before?: { bytes: string; startSeconds: number } | undefined;
 }
 
+/** Every frame of the page sends its own, so each names the stream it is about. */
 export type AheadCommand =
   | ({ target: 'engine'; type: 'ahead-sound' } & AheadSound)
   /** Nothing follows the last piece. */
-  | { target: 'engine'; type: 'ahead-end' }
-  /** The sound being played could not be read ahead. */
-  | { target: 'engine'; type: 'ahead-pause' };
+  | { target: 'engine'; type: 'ahead-end'; stream: string }
+  /** The player started or stopped after its sound was sent. */
+  | { target: 'engine'; type: 'ahead-playing'; stream: string; playing: boolean }
+  /** The sound being played could not be read ahead, or its player is gone. */
+  | { target: 'engine'; type: 'ahead-pause'; stream: string };
 
-/** Over the `ahead-file` port, after the page asked for a plain sound file by its address. */
-export type FileSound =
-  | { piece: { init: string; bytes: string; startSeconds: number; endSeconds: number } }
-  | { end: true }
-  | { error: string };
+/** A part of a plain sound file, with its bytes in Base64. */
+export interface FilePart {
+  bytes: string;
+  /** Whether the file ends here. */
+  isLast: boolean;
+  /** The content type, empty when the server gives none. */
+  type: string;
+  /** Where the file was found, after any redirects. */
+  address: string;
+}
+
+export type FileReply = { ok: true; part: FilePart } | { ok: false; message: string };
 
 export type BackgroundCommand =
   | { target: 'background'; type: 'start'; tabId: number }
   | { target: 'background'; type: 'redetect' }
   | { target: 'background'; type: 'stop' }
   /** From a frame that has just loaded, which may hold a player. */
-  | { target: 'background'; type: 'frame' };
+  | { target: 'background'; type: 'frame' }
+  /** Asks for a part of a plain sound file that the page plays. Answered with a `FileReply`. */
+  | { target: 'background'; type: 'read-file'; url: string; start: number; length: number };
 
 /** A stretch of a caption said by one person. */
 export interface CaptionPart {
@@ -94,6 +108,8 @@ export type EngineEvent =
       endSeconds: number;
       event: Extract<EngineEvent, { type: 'caption' | 'skipped' }>;
     }
+  /** Another player is read ahead instead, so what was sent of this one is not captioned. `playing` is as last told. */
+  | { target: 'ui'; type: 'ahead-refused'; stream: string; playing: boolean }
   | { target: 'ui'; type: 'language'; language: string }
   | { target: 'ui'; type: 'skipped'; seconds: number }
   | { target: 'ui'; type: 'stopped' }

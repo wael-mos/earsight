@@ -16,9 +16,19 @@ interface Phrase {
   turns: Promise<VoiceTurn[]>;
 }
 
+/**
+ * Whether the engine moves on to this sound of another player. One that only loads waits while the present one plays,
+ * and of two that play, the last one that started wins. Sound that continues has lost its start, which was refused or
+ * replaced.
+ */
+export const mayTakeOver = (sound: Pick<AheadSound, 'playing' | 'continues'>, present: { playing: boolean }) =>
+  !sound.continues && (sound.playing || !present.playing);
+
 /** Captions one video from sound that the page has downloaded but not played yet. Times are positions in the video. */
 export class AheadListener {
   active = false;
+  /** Whether the player of this video plays, as its page last told. */
+  playing = false;
   private readonly worker = new Worker('speech-worker.js', { type: 'module' });
   /** Old stretches the worker has not finished with. What it finds in them is ignored. */
   private abandoned = 0;
@@ -43,8 +53,9 @@ export class AheadListener {
   }
 
   hear(sound: AheadSound): void {
+    this.playing = sound.playing;
     if (this.unreadable) return;
-    if (!sound.continues) {
+    if (!sound.continues || !this.listening) {
       this.abandon();
       this.startSeconds = sound.startSeconds;
       this.listening = true;

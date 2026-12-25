@@ -5,8 +5,9 @@ const TOLERANCE_SECONDS = 0.1;
 /** About a quarter of an hour. */
 const MAX_BYTES = 16 * 1024 * 1024;
 
+/** A piece shorter than the tolerance does not follow itself. */
 const follows = (next: SoundPiece, piece: SoundPiece) =>
-  Math.abs(next.startSeconds - piece.endSeconds) < TOLERANCE_SECONDS;
+  next.startSeconds > piece.startSeconds && Math.abs(next.startSeconds - piece.endSeconds) < TOLERANCE_SECONDS;
 
 export interface PlannedPiece {
   piece: SoundPiece;
@@ -17,6 +18,8 @@ export interface PlannedPiece {
 
 /** Decides which sound of one video to caption next, given what was downloaded and where the viewer is. */
 export class AheadPlan {
+  /** Where the viewer is. When too much is kept, the pieces furthest from here go first. */
+  viewerSeconds = 0;
   /** In the order of the video. */
   private pieces: SoundPiece[] = [];
   private planned = new Set<SoundPiece>();
@@ -32,14 +35,23 @@ export class AheadPlan {
     this.pieces.sort((a, b) => a.startSeconds - b.startSeconds);
     let bytes = this.pieces.reduce((sum, known) => sum + known.bytes.length, 0);
     while (bytes > MAX_BYTES) {
-      const oldest = this.pieces.shift()!;
-      this.planned.delete(oldest);
-      bytes -= oldest.bytes.length;
+      const behind = this.viewerSeconds - this.pieces[0]!.endSeconds;
+      const ahead = this.pieces.at(-1)!.startSeconds - this.viewerSeconds;
+      const furthest = (behind > ahead ? this.pieces.shift() : this.pieces.pop())!;
+      this.planned.delete(furthest);
+      bytes -= furthest.bytes.length;
     }
   }
 
   has(seconds: number): boolean {
     return this.pieceAt(seconds) !== undefined;
+  }
+
+  /** Where the sound that goes on from this position without a gap ends. */
+  coveredUntil(seconds: number): number {
+    let end = seconds;
+    for (let piece = this.pieceAt(seconds); piece; piece = this.after(piece)) end = piece.endSeconds;
+    return end;
   }
 
   next(seconds: number): PlannedPiece | undefined {

@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { choosePlayer } from './ahead-feeder.ts';
+import { AheadFile, partOf } from './ahead-file.ts';
+import { mayTakeOver } from './ahead-listener.ts';
 import { AheadPlan } from './ahead-plan.ts';
 import { aheadScripts, siteToAsk } from './ahead-sites.ts';
 import { Mp3FileSound, Mp3Sound } from './mp3-sound.ts';
@@ -208,10 +211,56 @@ describe('ahead sites', () => {
   });
 });
 
+describe('choosePlayer', () => {
+  const player = (currentSrc: string, state: 'playing' | 'paused' | 'ended', muted = false) => ({
+    currentSrc,
+    paused: state === 'paused',
+    ended: state === 'ended',
+    muted,
+  });
+  const isKnown = (stream: string) => stream.startsWith('known');
+
+  test('follows the player that plays, not the first one on the page', () => {
+    const next = player('known 2', 'playing');
+    for (const state of ['paused', 'ended'] as const) {
+      const old = player('known 1', state);
+      expect(choosePlayer([old, next], isKnown, old)).toBe(next);
+    }
+    expect(choosePlayer([player('known 1', 'playing', true), next], isKnown, undefined)).toBe(next);
+  });
+
+  test('stays with the current player while two play', () => {
+    const [first, second] = [player('known 1', 'playing'), player('known 2', 'playing')];
+    expect(choosePlayer([first, second], isKnown, second)).toBe(second);
+    expect(choosePlayer([first, second], isKnown, undefined)).toBe(first);
+  });
+
+  test('chooses none when only unknown sound is heard', () => {
+    const old = player('known 1', 'paused');
+    expect(choosePlayer([old, player('other', 'playing')], isKnown, old)).toBeUndefined();
+    expect(choosePlayer([old, player('other', 'playing', true)], isKnown, old)).toBe(old);
+  });
+
+  test('when nothing plays, keeps the current player or else takes the first known one', () => {
+    const [other, first, second] = [player('other', 'paused'), player('known 1', 'paused'), player('known 2', 'paused')];
+    expect(choosePlayer([other, first, second], isKnown, second)).toBe(second);
+    expect(choosePlayer([other, first], isKnown, second)).toBe(first);
+    expect(choosePlayer([other, first], isKnown, other)).toBe(first);
+  });
+});
+
+test('a player takes over when it starts, or when the present one does not play', () => {
+  const start = (playing: boolean) => ({ playing, continues: false });
+  expect(mayTakeOver(start(false), { playing: true })).toBe(false);
+  expect(mayTakeOver(start(false), { playing: false })).toBe(true);
+  expect(mayTakeOver(start(true), { playing: true })).toBe(true);
+  expect(mayTakeOver({ playing: true, continues: true }, { playing: false })).toBe(false);
+});
+
 describe('AheadPlan', () => {
-  const piece = (startSeconds: number, endSeconds = startSeconds + 10): SoundPiece => ({
+  const piece = (startSeconds: number, endSeconds = startSeconds + 10, size = 1): SoundPiece => ({
     init: new Uint8Array(),
-    bytes: new Uint8Array(1),
+    bytes: new Uint8Array(size),
     startSeconds,
     endSeconds,
   });
@@ -260,5 +309,139 @@ describe('AheadPlan', () => {
     plan.add(piece(0.02, 9.98));
     expect(planned(plan, 0)).toEqual([]);
     expect(plan.isAtEnd).toBe(true);
+  });
+
+  test('goes on after a piece that is shorter than the tolerance', () => {
+    const plan = new AheadPlan();
+    plan.add(piece(0, 0.05));
+    expect(planned(plan, 0)).toEqual(['0']);
+    plan.add(piece(0.05, 10));
+    expect(planned(plan, 0)).toEqual(['+0.05']);
+    expect(plan.coveredUntil(0)).toBe(10);
+  });
+
+  test('drops what is furthest from the viewer when too much is kept', () => {
+    const plan = new AheadPlan();
+    const kept = () => [0, 10, 20, 30, 40].filter((start) => plan.has(start + 5));
+    for (const start of [0, 10, 20, 30, 40]) plan.add(piece(start, start + 10, 4 * 1024 * 1024));
+    expect(kept()).toEqual([0, 10, 20, 30]);
+    plan.viewerSeconds = 35;
+    plan.add(piece(40, 50, 4 * 1024 * 1024));
+    expect(kept()).toEqual([10, 20, 30, 40]);
+  });
+});
+
+describe('AheadFile', () => {
+  // MPEG-1 Layer III at 320 kbit/s and 44.1 kHz. The 16 MB that are kept last 7 minutes.
+  const FRAME_BYTES = 1044;
+  const FRAME_SECONDS = 1152 / 44100;
+  const mp3 = (minutes: number) => {
+    const file = new Uint8Array(Math.round((minutes * 60) / FRAME_SECONDS) * FRAME_BYTES);
+    for (let at = 0; at < file.length; at += FRAME_BYTES) file.set([0xff, 0xfb, 0xe0, 0x00], at);
+    return file;
+  };
+  const open = (content: Uint8Array) => {
+    const plan = new AheadPlan();
+    const starts: number[] = [];
+    const file = new AheadFile(plan, async (start, length) => {
+      starts.push(start);
+      return {
+        bytes: content.subarray(start, start + length).toBase64(),
+        isLast: start + length >= content.length,
+        type: 'audio/mpeg',
+        address: 'https://example.com/song',
+      };
+    });
+    /** Returns how many seconds are known ahead of the viewer once nothing more is read. */
+    const watchAt = async (seconds: number) => {
+      plan.viewerSeconds = seconds;
+      while (await file.readOn());
+      return plan.coveredUntil(seconds) - seconds;
+    };
+    return { plan, starts, file, watchAt };
+  };
+
+  test('reads about two minutes ahead, and on when the viewer moves', async () => {
+    const { starts, file, watchAt } = open(mp3(6));
+    for (const seconds of [0, 60, 200]) {
+      const ahead = await watchAt(seconds);
+      expect(ahead).toBeGreaterThanOrEqual(120);
+      expect(ahead).toBeLessThan(150);
+    }
+    expect(file.isComplete).toBe(false);
+    expect(await watchAt(300)).toBeCloseTo(60, 0);
+    expect(file.isComplete).toBe(true);
+    const read = starts.length;
+    await watchAt(350);
+    expect(starts).toHaveLength(read);
+    expect(starts).toEqual([...new Set(starts)].sort((a, b) => a - b));
+  });
+
+  test('asks for one part at a time', async () => {
+    const { starts, file } = open(mp3(1));
+    const first = file.readOn();
+    expect(await file.readOn()).toBe(false);
+    expect(await first).toBe(true);
+    expect(starts).toEqual([0]);
+  });
+
+  test('starts over when the viewer goes back to a part that was dropped', async () => {
+    const { plan, starts, watchAt } = open(mp3(12));
+    await watchAt(0);
+    await watchAt(600);
+    expect(plan.has(5)).toBe(false);
+    const read = starts.length;
+    await watchAt(500);
+    expect(starts).toHaveLength(read);
+    expect(await watchAt(5)).toBeGreaterThanOrEqual(120);
+    expect(starts[read]).toBe(0);
+  });
+
+  test('refuses a file it cannot cut into pieces', async () => {
+    const part = { bytes: '', isLast: true, type: 'audio/wav', address: 'https://example.com/song.wav' };
+    await expect(new AheadFile(new AheadPlan(), async () => part).readOn()).rejects.toThrow('audio/wav');
+  });
+});
+
+describe('partOf', () => {
+  const answer = (status: number, headers: Record<string, string>, ...parts: number[][]) => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      pull(controller) {
+        const part = parts.shift();
+        if (part) controller.enqueue(Uint8Array.from(part));
+        else controller.close();
+      },
+      cancel: () => void (cancelled = true),
+    });
+    return { response: new Response(body, { status, headers }), wasCancelled: () => cancelled };
+  };
+  const bytesOf = ({ bytes }: { bytes: string }) => [...Uint8Array.fromBase64(bytes)];
+
+  test('takes the range a server answers with', async () => {
+    const middle = await partOf(answer(206, { 'content-range': 'bytes 4-6/9' }, [4, 5], [6]).response, 4, 3);
+    expect([bytesOf(middle), middle.isLast]).toEqual([[4, 5, 6], false]);
+    const last = await partOf(answer(206, { 'content-range': 'bytes 7-8/9' }, [7, 8]).response, 7, 3);
+    expect([bytesOf(last), last.isLast]).toEqual([[7, 8], true]);
+  });
+
+  test('finds the end also when the range is hidden from the extension', async () => {
+    const middle = await partOf(answer(206, { 'content-length': '3' }, [4, 5, 6]).response, 4, 3);
+    expect([bytesOf(middle), middle.isLast]).toEqual([[4, 5, 6], false]);
+    const last = await partOf(answer(206, { 'content-length': '2' }, [7, 8]).response, 7, 3);
+    expect([bytesOf(last), last.isLast]).toEqual([[7, 8], true]);
+  });
+
+  test('skips to the range in a whole file, and does not download the rest', async () => {
+    const { response, wasCancelled } = answer(200, { 'content-length': '9' }, [0, 1, 2], [3, 4], [5, 6, 7], [8]);
+    const part = await partOf(response, 4, 2);
+    expect([bytesOf(part), part.isLast]).toEqual([[4, 5], false]);
+    expect(wasCancelled()).toBe(true);
+  });
+
+  test('refuses a live stream, which has no length', async () => {
+    const { response, wasCancelled } = answer(200, {}, [0, 1, 2], [3, 4]);
+    await expect(partOf(response, 0, 2)).rejects.toThrow('live stream');
+    expect(wasCancelled()).toBe(true);
   });
 });
