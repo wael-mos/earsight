@@ -38,6 +38,15 @@ async function readRange(url: string, start: number, length: number): Promise<Fi
   return reply.part;
 }
 
+/** Players whose present song has not led to a new language search yet. */
+const newSongs = new WeakSet<HTMLMediaElement>();
+
+/** Another video or an advert may be in another language. While it is muted, the one heard before still counts. */
+function searchLanguage(player: HTMLMediaElement): void {
+  if (!feeder?.running || player.muted || !newSongs.delete(player)) return;
+  void chrome.runtime.sendMessage({ target: 'background', type: 'redetect' } satisfies BackgroundCommand);
+}
+
 function listen(): void {
   feeder ??= new AheadFeeder(
     tellEngine,
@@ -46,6 +55,11 @@ function listen(): void {
     () => void showHint('Reload this page to get captions before the words are heard.'),
   );
   feeder.start();
+  // In a frame that loads after Start, the song may have loaded before this script came.
+  for (const player of document.querySelectorAll<HTMLMediaElement>('video, audio')) {
+    if (player.readyState >= player.HAVE_METADATA) newSongs.add(player);
+    searchLanguage(player);
+  }
   void followProtectedSound();
 }
 
@@ -204,15 +218,18 @@ if (!globalThis.captionsInjected) {
   chrome.runtime.onMessage.addListener((message: Message) => {
     if (message.target === 'overlay') void show(message.event);
   });
-  // Another video or an advert may be in another language. Media events do not bubble, so this listens on the way down.
-  document.addEventListener(
-    'loadedmetadata',
-    ({ target }) => {
-      if (!feeder?.running || !(target instanceof HTMLMediaElement) || target.muted) return;
-      void chrome.runtime.sendMessage({ target: 'background', type: 'redetect' } satisfies BackgroundCommand);
-    },
-    { capture: true },
-  );
+  // Media events do not bubble, so this listens on the way down.
+  for (const type of ['loadedmetadata', 'volumechange'] as const) {
+    document.addEventListener(
+      type,
+      ({ target }) => {
+        if (!(target instanceof HTMLMediaElement)) return;
+        if (type === 'loadedmetadata') newSongs.add(target);
+        searchLanguage(target);
+      },
+      { capture: true },
+    );
+  }
   onSettingsChanged((settings) => void overlay?.then((view) => view.applySettings(settings)));
   onSettingsChanged(({ playProtectedLate }) => {
     playLate = playProtectedLate;

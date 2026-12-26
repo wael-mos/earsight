@@ -185,6 +185,12 @@ globalThis.addPlayer = (path) => new Promise((resolve) => {
 });
 </script></body>`;
 
+// Its song has loaded before captions can come into the frame, because the page waits for it.
+const EARLY_PLAYER_PAGE = `<!doctype html><title>early player</title><video id="clip"></video><script>
+clip.onloadedmetadata = () => fetch('/song-loaded');
+fetch('/clip.mp3').then((response) => response.blob()).then((file) => { clip.src = URL.createObjectURL(file); });
+</script><script src="/after-song.js"></script>`;
+
 interface EngineEvent {
   type: string;
   at: number;
@@ -215,6 +221,9 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
   '/ahead-two-frames': ['text/html', AHEAD_FRAME_PAGE],
   '/live-frame': ['text/html', AHEAD_FRAME_PAGE],
+  '/live-new-frame': ['text/html', AHEAD_FRAME_PAGE],
+  '/early-player': ['text/html', EARLY_PLAYER_PAGE],
+  '/after-song.js': ['text/javascript', ''],
   '/ahead-file': ['text/html', aheadFilePage('/clip.mp3')],
   '/ahead-file-long': ['text/html', aheadFilePage('/long.mp3')],
   '/delay': ['text/html', DELAY_PAGE],
@@ -225,7 +234,10 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/delay-picture': ['text/html', DELAY_PICTURE_PAGE],
 };
 let modelRequests = 0;
+const songLoaded = Promise.withResolvers<void>();
 const server = createServer(async (request, response) => {
+  if (request.url === '/song-loaded') songLoaded.resolve();
+  if (request.url === '/after-song.js') await songLoaded.promise;
   const model = /^\/(.+?\/.+?)\/resolve\/\w+\/(.+)$/.exec(request.url ?? '');
   if (model) {
     modelRequests++;
@@ -436,27 +448,46 @@ async function checkTwoFrames() {
   await stopCaptions(popup);
 }
 
-/** The next song of a player in a frame may be in another language, also when it is captioned live. */
-async function checkFrameLanguage() {
-  const { page, popup } = await startCaptions('/live-frame');
-  const settlesOn = (language: string) => popup(`new Promise((resolve, reject) => {
-    setTimeout(() => reject(new Error('the language did not become ${language}')), 30000);
-    const check = (m) => { if (m.type === 'language' && m.language === '${language}') resolve(true); };
-    events.forEach(check);
-    chrome.runtime.onMessage.addListener(check);
-  })`);
-  await page(`addPlayer('/live-player').then(() => { clip.loop = true; return clip.play(); })`);
-  await settlesOn('fr');
-  // Without an address on the web, the file cannot be read ahead.
-  await page(`fetch('/clip.mp3').then((response) => response.blob()).then((file) => {
-    clip.src = URL.createObjectURL(file);
-    return clip.play();
-  })`);
-  await settlesOn('en');
-  console.log('FRAME LANGUAGE OK: French, then English for the next song');
+const settlesOn = (popup: Page, language: string) => popup(`new Promise((resolve, reject) => {
+  setTimeout(() => reject(new Error('the language did not become ${language}')), 30000);
+  const check = (m) => { if (m.type === 'language' && m.language === '${language}') resolve(true); };
+  events.forEach(check);
+  chrome.runtime.onMessage.addListener(check);
+})`);
+
+// Without an address on the web, the file cannot be read ahead.
+const PLAY_ENGLISH = `fetch('/clip.mp3').then((response) => response.blob()).then((file) => {
+  clip.src = URL.createObjectURL(file);
+  return clip.play();
+})`;
+
+/** The next song may be in another language, also when it is captioned live. */
+async function checkNextLanguage(name: string, path: string, playFrench: string, playEnglish: string) {
+  const { page, popup } = await startCaptions(path);
+  await page(playFrench);
+  await settlesOn(popup, 'fr');
+  await page(playEnglish);
+  await settlesOn(popup, 'en');
+  console.log(`LANGUAGE OK (${name}): French, then English for the next song`);
   await page('clip.pause()');
   await stopCaptions(popup);
 }
+const FRENCH_IN_FRAME = `addPlayer('/live-player').then(() => { clip.loop = true; return clip.play(); })`;
+const checkFrameLanguage = () => checkNextLanguage('frame', '/live-frame', FRENCH_IN_FRAME, PLAY_ENGLISH);
+const checkNewFrameLanguage = () =>
+  checkNextLanguage(
+    'new frame',
+    '/live-new-frame',
+    FRENCH_IN_FRAME,
+    `document.querySelector('iframe').remove(); addPlayer('/early-player').then(() => clip.play())`,
+  );
+const checkUnmutedLanguage = () =>
+  checkNextLanguage(
+    'unmuted later',
+    '/live-unmuted',
+    'clip.loop = true; clip.play()',
+    `clip.muted = true; ${PLAY_ENGLISH}.then(() => { clip.muted = false; })`,
+  );
 
 /** Of a file too long to keep whole, the part the viewer skips to has to be read ahead, and then the player's next file. */
 async function checkLongFile() {
@@ -763,6 +794,8 @@ try {
   await checkNextTrack();
   await checkTwoFrames();
   await checkFrameLanguage();
+  await checkNewFrameLanguage();
+  await checkUnmutedLanguage();
   await checkLongFile();
   await checkDelayOff();
   await checkHeadStart();
