@@ -214,6 +214,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/ahead-open': ['text/html', AHEAD_TRACKS_PAGE],
   '/ahead-frame': ['text/html', AHEAD_FRAME_PAGE],
   '/ahead-two-frames': ['text/html', AHEAD_FRAME_PAGE],
+  '/live-frame': ['text/html', AHEAD_FRAME_PAGE],
   '/ahead-file': ['text/html', aheadFilePage('/clip.mp3')],
   '/ahead-file-long': ['text/html', aheadFilePage('/long.mp3')],
   '/delay': ['text/html', DELAY_PAGE],
@@ -432,6 +433,28 @@ async function checkTwoFrames() {
   await page(`second.currentTime = 20; undefined`);
   const line = (await linesAhead(popup, 1, (line) => isOfSecond(line) && line.startSeconds! > 40))[0]!;
   console.log(`TWO FRAMES OK: ${line.startSeconds!.toFixed(1)} s: ${line.event?.caption?.text}`);
+  await stopCaptions(popup);
+}
+
+/** The next song of a player in a frame may be in another language, also when it is captioned live. */
+async function checkFrameLanguage() {
+  const { page, popup } = await startCaptions('/live-frame');
+  const settlesOn = (language: string) => popup(`new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error('the language did not become ${language}')), 30000);
+    const check = (m) => { if (m.type === 'language' && m.language === '${language}') resolve(true); };
+    events.forEach(check);
+    chrome.runtime.onMessage.addListener(check);
+  })`);
+  await page(`addPlayer('/live-player').then(() => { clip.loop = true; return clip.play(); })`);
+  await settlesOn('fr');
+  // Without an address on the web, the file cannot be read ahead.
+  await page(`fetch('/clip.mp3').then((response) => response.blob()).then((file) => {
+    clip.src = URL.createObjectURL(file);
+    return clip.play();
+  })`);
+  await settlesOn('en');
+  console.log('FRAME LANGUAGE OK: French, then English for the next song');
+  await page('clip.pause()');
   await stopCaptions(popup);
 }
 
@@ -739,6 +762,7 @@ try {
   await checkAhead('/ahead-file');
   await checkNextTrack();
   await checkTwoFrames();
+  await checkFrameLanguage();
   await checkLongFile();
   await checkDelayOff();
   await checkHeadStart();

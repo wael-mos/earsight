@@ -208,7 +208,7 @@ if (!globalThis.captionsInjected) {
   document.addEventListener(
     'loadedmetadata',
     ({ target }) => {
-      if (!overlay || !(target instanceof HTMLMediaElement) || target.muted) return;
+      if (!feeder?.running || !(target instanceof HTMLMediaElement) || target.muted) return;
       void chrome.runtime.sendMessage({ target: 'background', type: 'redetect' } satisfies BackgroundCommand);
     },
     { capture: true },
