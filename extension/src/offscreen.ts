@@ -1,6 +1,6 @@
 import { AheadListener, mayTakeOver } from './ahead-listener.ts';
 import type { LoadedModels } from './caption-models.ts';
-import { isUnusable, judge, losesWords, wordsAfter } from './caption-quality.ts';
+import { isUnusable, losesWords, mayShowLive, wordsAfter } from './caption-quality.ts';
 import { Captioner } from './captioner.ts';
 import type { SoundDelay } from './delay-line.ts';
 import { DelayedCaptions } from './delayed-captions.ts';
@@ -29,6 +29,9 @@ import { TabCapture } from './tab-capture.ts';
 import { splitCaption } from './voice-changes.ts';
 import { Voices } from './voices.ts';
 import { watchGpu } from './webgpu.ts';
+
+/** How long a live caption may wait to learn who says which part. */
+const MAX_SPLIT_MS = 600;
 
 const deliver = (event: EngineEvent) => chrome.runtime.sendMessage(event).catch(() => undefined);
 const publish = (event: EngineEvent) => void deliver(event);
@@ -64,6 +67,8 @@ interface Phrase {
   segment: SpeechSegment;
   /** Only for finished phrases. Asked for as soon as they arrive, so that every voice is learned in order. */
   turns?: Promise<VoiceTurn[]>;
+  /** Only for finished phrases. Aborts when the next one is finished. */
+  nextWaits?: AbortSignal;
 }
 
 /** Kept between sessions so that stopping and starting again does not reload the models. */
@@ -119,6 +124,8 @@ class Session {
       this.show({ target: 'ui', type: 'skipped', seconds: segment.durationSeconds }, segment.startSeconds);
     },
   );
+  /** Aborted when a phrase after the newest finished one is finished. */
+  private nextFinished = new AbortController();
   private readonly captioner: Captioner;
   /** While it is active, the sound of the tab is not captioned. */
   private ahead: AheadListener | undefined;
@@ -185,7 +192,13 @@ class Session {
     if (ignored && this.ahead?.active) return;
     switch (event.type) {
       case 'speech':
-        this.queue.pushFinished({ segment: event.segment, turns: voices.identify(event.segment) });
+        this.nextFinished.abort();
+        this.nextFinished = new AbortController();
+        this.queue.pushFinished({
+          segment: event.segment,
+          turns: voices.identify(event.segment),
+          nextWaits: this.nextFinished.signal,
+        });
         break;
       case 'preview':
         this.queue.pushPreview({ segment: event.segment });
@@ -266,7 +279,7 @@ class Session {
     await this.queue.idle();
   }
 
-  private async caption({ segment: heard, turns }: Phrase): Promise<void> {
+  private async caption({ segment: heard, turns, nextWaits }: Phrase): Promise<void> {
     if (this.ahead?.active) return;
     const written = await this.captioner.write(heard);
     const { segment, result, verdict } = written;
@@ -284,7 +297,7 @@ class Session {
     // The live words have no times, so there is no telling where a change falls in them.
     const parts = keepLive
       ? splitCaption([], heardTurns, durationSeconds)
-      : await this.captioner.split(written, heardTurns);
+      : await this.captioner.split(written, heardTurns, AbortSignal.any([nextWaits!, AbortSignal.timeout(MAX_SPLIT_MS)]), true);
     this.captioner.remember(written, keepLive && !unusable ? 'uncertain' : verdict);
     if (text === '') {
       if (verdict === 'garbled') this.show({ target: 'ui', type: 'skipped', seconds: durationSeconds }, startSeconds);
@@ -309,13 +322,14 @@ class Session {
     ]);
     signal.throwIfAborted();
     this.previewSpeaker = speaker;
-    if (judge(result, segment.durationSeconds) !== 'confident') return;
+    if (!mayShowLive(result, segment.durationSeconds, this.captioner.speed)) return;
     if (losesWords(result.text, this.previewText)) return;
-    this.publishPreview(result.text, segment.durationSeconds, segment.detectedAt, segment.startSeconds);
+    const isDoubtful = result.averageLogProbability < result.doubtBelow;
+    this.publishPreview(result.text, segment.durationSeconds, segment.detectedAt, segment.startSeconds, isDoubtful);
   }
 
-  private publishPreview(text: string, seconds: number, heardAt: number, startSeconds: number): void {
-    const stableLength = sharedPrefixLength(text, this.previewText);
+  private publishPreview(text: string, seconds: number, heardAt: number, startSeconds: number, isDoubtful = false): void {
+    const stableLength = isDoubtful ? 0 : sharedPrefixLength(text, this.previewText);
     this.previewText = text;
     this.previewSeconds = seconds;
     const latencyMs = epochNow() - heardAt;
@@ -349,7 +363,11 @@ async function quit(): Promise<void> {
 }
 
 async function run(command: EngineCommand): Promise<void> {
-  if (command.type === 'redetect') return session?.redetect();
+  if (command.type === 'redetect') {
+    // Another video has other people.
+    voices.reset();
+    return session?.redetect();
+  }
   if (command.type === 'sound-delay') return session?.delaySound(command.state, command.fast, command.at);
   if (command.type !== 'start' && command.type !== 'stop') return session?.hearAhead(command);
   await stop();

@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { transcribeWith } from './caption-models.ts';
 import { pageStarts } from './caption-pages.ts';
-import { deservesRetry, judge, losesWords, nextHint, repeatsItself, wordsAfter } from './caption-quality.ts';
+import { deservesRetry, judge, losesWords, mayShowLive, nextHint, repeatsItself, withoutStrayMark, wordsAfter } from './caption-quality.ts';
+import { Captioner } from './captioner.ts';
 import { DelayLine, type SoundDelay } from './delay-line.ts';
 import { DelayedCaptions } from './delayed-captions.ts';
 import { createDetokenizer, createPieceDetokenizer } from './detokenizer.ts';
@@ -11,9 +12,10 @@ import { FAST_SECONDS, HeadStart } from './head-start.ts';
 import { LanguageLock } from './language-lock.ts';
 import type { VoiceTurn } from './messages.ts';
 import { modelsFor } from './models.ts';
+import { voiceMarks } from './overlay.ts';
 import { PhraseQueue } from './phrase-queue.ts';
 import { RecentAudio, SAMPLE_RATE } from './recent-audio.ts';
-import type { Transcription } from './transcriber.ts';
+import type { TranscribeRequest, Transcription } from './transcriber.ts';
 import { audioOf, findRuns, likeliestClasses, splitCaption, timeSentences } from './voice-changes.ts';
 import { VoiceTracker } from './voice-tracker.ts';
 
@@ -34,7 +36,11 @@ describe('judge', () => {
   test('accepts clear speech and marks shaky speech', () => {
     expect(judge(spoken({}), 3)).toBe('confident');
     expect(judge(spoken({ averageLogProbability: -0.9 }), 3)).toBe('uncertain');
-    expect(judge(spoken({ averageLogProbability: -0.3 }), 3, -0.2)).toBe('uncertain');
+  });
+
+  test('doubts a caption by the scale of the model that wrote it', () => {
+    expect(judge(spoken({ averageLogProbability: -0.3 }), 3)).toBe('confident');
+    expect(judge(spoken({ averageLogProbability: -0.3, doubtBelow: -0.2 }), 3)).toBe('uncertain');
   });
 
   test('rejects text that Whisper is likely to have invented', () => {
@@ -44,8 +50,29 @@ describe('judge', () => {
   });
 
   test('tells unusable words apart from silence', () => {
-    expect(judge(spoken({ tokens: [9, 5, 6, 5, 6, 5, 6, 5, 6] }), 3)).toBe('garbled');
     expect(judge(spoken({ text: 'word '.repeat(40) }), 3)).toBe('garbled');
+  });
+
+  test('catches the loops that songs have led to', () => {
+    // "wa wa wa", "doo doo doo" and "Keine Lust. Keine Lust.", as long as they were.
+    const loops = [
+      { run: [3507], length: 133, seconds: 6.784 },
+      { run: [13768, 633], length: 147, seconds: 7.648 },
+      { run: [6214, 751, 691, 678, 13785], length: 111, seconds: 5.408 },
+    ];
+    for (const { run, length, seconds } of loops) {
+      const tokens = Array.from({ length }, (_, i) => run[i % run.length]!);
+      expect(judge(spoken({ tokens }), seconds)).toBe('garbled');
+      expect(judge(spoken({ tokens }), seconds, 2)).toBe('garbled');
+    }
+  });
+
+  test('lets more words through while the player runs fast', () => {
+    const fast = spoken({ text: 'word '.repeat(17), tokens: Array.from({ length: 20 }, (_, i) => i) });
+    expect(judge(fast, 2)).toBe('garbled');
+    expect(judge(fast, 2, 1.5)).toBe('confident');
+    expect(judge(fast, 1, 2)).toBe('garbled');
+    expect(judge(spoken({}), 1, 0.5)).toBe('confident');
   });
 
   test('keeps a stock phrase that was probably said', () => {
@@ -56,6 +83,17 @@ describe('judge', () => {
 
   test('keeps natural repetition', () => {
     expect(judge(spoken({ text: 'no no no', tokens: [7, 7, 7] }), 1)).toBe('confident');
+    const no = [1390, 13784, 697, 13784, 697, 13784, 697, 13784, 697, 13785];
+    // As Cohere wrote them.
+    const byCohere = { noSpeechProbability: undefined };
+    expect(judge(spoken({ text: 'No, no, no, no, no.', tokens: no, ...byCohere }), 2.5)).toBe('confident');
+    const go = [2275, 13943, 2275, 13943, 2275, 13943, 2275, 13943];
+    expect(judge(spoken({ text: 'Go! Go! Go! Go!', tokens: go, ...byCohere }), 1.5)).toBe('confident');
+  });
+
+  test('doubts repeated words that Whisper wrote, because it invents them over music', () => {
+    const tokens = Array.from({ length: 21 }, (_, i) => [1044, 291, 13][i % 3]!);
+    expect(judge(spoken({ text: 'Thank you. '.repeat(7), tokens }), 6)).toBe('uncertain');
   });
 });
 
@@ -77,6 +115,7 @@ test('repeatsItself spots a phrase said twice in a row', () => {
 test('deservesRetry picks stumbles, not silence', () => {
   expect(deservesRetry(spoken({ text: 'to attack him, to attack him' }), 3)).toBe(true);
   expect(deservesRetry(spoken({ text: 'word '.repeat(40) }), 3)).toBe(true);
+  expect(deservesRetry(spoken({ text: 'Go! Go! Go! Go!', tokens: [2, 1, 2, 1, 2, 1, 2, 1] }), 3)).toBe(true);
   expect(deservesRetry(spoken({ text: '' }), 3)).toBe(false);
   expect(deservesRetry(spoken({}), 3)).toBe(false);
 });
@@ -116,6 +155,50 @@ describe('VoiceTracker', () => {
     expect(voices.recognise(ben)).toBeUndefined();
     expect(voices.learn(ben)).toBe(1);
   });
+
+  test('less than a second of speech finds a known voice but never adds one', () => {
+    const voices = new VoiceTracker();
+    voices.learn(anna);
+    // As similar as 0.3 s of the same person: too little for `recognise`.
+    const reply = new Float32Array([0.4, 0, 0.9]);
+    expect(voices.identify(reply, 0.3)).toBe(0);
+    expect(voices.identify(reply, 0.99)).toBe(0);
+    expect(voices.identify(ben, 0.99)).toBeUndefined();
+    expect(voices.identify(reply, 1)).toBe(1);
+  });
+});
+
+test('voiceMarks shows an unknown voice without the colour or dash of another person', () => {
+  const settings = { markSpeakers: true, backgroundColor: '#000000' };
+  const [known] = voiceMarks([1], 0, settings);
+  expect(known!.dash).not.toBe('');
+  expect(known!.color).not.toBe('');
+  expect(voiceMarks([undefined], 1, settings)).toEqual([{ dash: '', color: '' }]);
+  expect(voiceMarks([1], 1, settings)).toEqual([{ dash: '', color: known!.color }]);
+  expect(voiceMarks([1, undefined], 1, settings)[1]).toEqual({ dash: known!.dash, color: '' });
+});
+
+test('a new language search forgets the voices', async () => {
+  const { Worker, chrome } = globalThis;
+  const told: unknown[] = [];
+  class StandIn {
+    constructor(private readonly script: string) {}
+    postMessage(command: unknown): void {
+      if (this.script === 'voice-worker.js') told.push(command);
+    }
+  }
+  type Listener = (message: unknown, sender: object, reply: (reply: unknown) => void) => boolean;
+  const listeners: Listener[] = [];
+  const onMessage = { addListener: (listener: Listener) => listeners.push(listener) };
+  Object.assign(globalThis, { Worker: StandIn, chrome: { runtime: { onMessage } } });
+  try {
+    await import('./offscreen.ts');
+    const reply = await new Promise((resolve) => listeners[0]!({ target: 'engine', type: 'redetect' }, {}, resolve));
+    expect(reply).toEqual({ ok: true });
+    expect(told).toEqual([{ type: 'reset' }]);
+  } finally {
+    Object.assign(globalThis, { Worker, chrome });
+  }
 });
 
 describe('voice changes', () => {
@@ -183,6 +266,39 @@ describe('voice changes', () => {
     const long = 'I went to the market and bought some apples. Then home.';
     expect(await timeSentences(long, turnsAt(0, 1), async () => 'I went to')).toEqual([{ text: long, startSeconds: 0 }]);
   });
+
+  /** A live caption with two voice changes, for which the model answers so often and then never, unless it is aborted. */
+  const splitLive = (answers: string[], enough: AbortSignal) => {
+    const transcribe = async ({ signal }: TranscribeRequest) => {
+      const answer = answers.shift();
+      if (answer !== undefined) return spoken({ text: answer });
+      return new Promise<never>((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)));
+    };
+    const cohere = { transcribe, release: async () => undefined };
+    const captioner = new Captioner({ cohere }, { clean: async (heard) => heard }, { model: 'cohere', language: 'en' });
+    const segment = { samples: new Float32Array(4 * SAMPLE_RATE), startSeconds: 0, durationSeconds: 4, detectedAt: 0, capped: false };
+    const result = { ...spoken({ text, segments: undefined }), model: 'cohere' as const, earlier: undefined };
+    const written = { segment, result, verdict: 'confident' as const, retried: false };
+    return captioner.split(written, turnsAt(0, 1.4, 2.5), enough, true);
+  };
+
+  test('a live caption gets every dash found in time, and the ones found so far when time is up', async () => {
+    const myArm = { start: text.indexOf('My arm.'), speaker: 1 };
+    const all = await splitLive(['Where does it hurt my', 'Where does it hurt? My arm.'], new AbortController().signal);
+    expect(all).toEqual([{ start: 0, speaker: 0 }, myArm, { start: text.indexOf('Since when?'), speaker: 2 }]);
+    const time = new AbortController();
+    const some = splitLive(['Where does it hurt my'], time.signal);
+    setTimeout(() => time.abort());
+    expect(await some).toEqual([{ start: 0, speaker: 0 }, myArm]);
+  });
+
+  test('a live caption comes without dashes when the next phrase is finished first', async () => {
+    const next = new AbortController();
+    const parts = splitLive([], next.signal);
+    next.abort();
+    expect(await parts).toEqual([{ start: 0, speaker: 2 }]);
+    expect(await splitLive(['Where does it hurt my'], AbortSignal.abort())).toEqual([{ start: 0, speaker: 2 }]);
+  });
 });
 
 test('RecentAudio keeps phrases where they were said', () => {
@@ -204,9 +320,28 @@ test('nextHint skips tiny captions and forgets after a doubtful one or a guessed
   expect(nextHint(earlier, spoken({ tokens: caption, givesHint: false }), 'confident')).toEqual([]);
 });
 
+test('mayShowLive shows words that Cohere doubts a little, and hides bad ones', () => {
+  const heard = (averageLogProbability: number) => spoken({ averageLogProbability, doubtBelow: -0.2 });
+  expect(judge(heard(-0.4), 4)).toBe('uncertain');
+  expect([-0.1, -0.4, -0.8].map((average) => mayShowLive(heard(average), 4, 1))).toEqual([true, true, false]);
+});
+
+test('withoutStrayMark drops the end of the sentence before', () => {
+  expect(withoutStrayMark('. But we are')).toBe('But we are');
+  expect(withoutStrayMark(', pensando en ti,')).toBe('pensando en ti,');
+  expect(withoutStrayMark('! ¡Busca un hueco')).toBe('¡Busca un hueco');
+  expect(withoutStrayMark('... ¡Destacar!')).toBe('... ¡Destacar!');
+  expect(withoutStrayMark("'Cause I know")).toBe("'Cause I know");
+});
+
 test('wordsAfter keeps the live words that come after a cut', () => {
   expect(wordsAfter('to capture a regiment,', 'to capture a regiment a detachment or')).toBe('a detachment or');
   expect(wordsAfter('to capture a regiment', 'to capture a')).toBe('');
+});
+
+test('wordsAfter finds the words after a cut in languages without spaces', () => {
+  expect(wordsAfter('今日はいい天気です。', '今日はいい天気です明日は雨が降ります')).toBe('明日は雨が降ります');
+  expect(wordsAfter('今天天气很好。', '今天天气很好我们去公园吧')).toBe('我们去公园吧');
 });
 
 describe('LanguageLock', () => {
@@ -292,6 +427,67 @@ test('transcribeWith captions a phrase alone when Cohere writes nothing after th
   expect(await captioned('')).toBe('alone');
 });
 
+describe('Captioner', () => {
+  const phrase = (startSeconds: number) => ({
+    samples: new Float32Array(4 * SAMPLE_RATE),
+    startSeconds,
+    durationSeconds: 4,
+    detectedAt: 0,
+    capped: false,
+  });
+  const captionerWith = (write: (request: TranscribeRequest) => Partial<Transcription>) => {
+    const transcribe = async (request: TranscribeRequest) => spoken({ givesHint: false, ...write(request) });
+    const cohere = { transcribe, release: async () => undefined };
+    return new Captioner({ cohere }, { clean: async (heard) => heard }, { model: 'cohere', language: 'en' });
+  };
+  const youKnow = {
+    text: 'You know, you know, you know, you know.',
+    tokens: [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3],
+    noSpeechProbability: undefined,
+  };
+
+  test('does not trust repeated words that only come out after earlier phrases', async () => {
+    const captioner = captionerWith(({ earlier }) => (earlier ? youKnow : { text: 'One day it all will come' }));
+    const first = await captioner.write(phrase(0));
+    captioner.remember(first, first.verdict);
+    expect((await captioner.write(phrase(4))).result.text).toBe('One day it all will come');
+  });
+
+  test('shows repeated words that come out alone too', async () => {
+    let written = 0;
+    const captioner = captionerWith(() => (written++ === 0 ? { text: 'One day it all will come' } : youKnow));
+    const first = await captioner.write(phrase(0));
+    captioner.remember(first, first.verdict);
+    const { result, verdict } = await captioner.write(phrase(4));
+    expect([result.text, verdict]).toEqual([youKnow.text, 'confident']);
+  });
+
+  test('repeated words are no context for the next phrase', async () => {
+    const heardAfter: boolean[] = [];
+    const captioner = captionerWith(({ earlier }) => {
+      heardAfter.push(earlier !== undefined);
+      return youKnow;
+    });
+    for (const start of [0, 4]) {
+      const written = await captioner.write(phrase(start));
+      captioner.remember(written, written.verdict);
+    }
+    expect(heardAfter).toEqual([false, false]);
+  });
+
+  test('better words are never repeated ones', async () => {
+    const captioner = captionerWith(({ keepLike }) => (keepLike ? youKnow : { text: 'One day it all will come' }));
+    expect(await captioner.improve(await captioner.write(phrase(0)), [phrase(4)])).toBeUndefined();
+  });
+
+  test('allows for the speed of the player', async () => {
+    const captioner = captionerWith(() => ({ text: 'word '.repeat(40) }));
+    expect((await captioner.write(phrase(0))).verdict).toBe('garbled');
+    captioner.speed = 2;
+    expect((await captioner.write(phrase(0))).verdict).toBe('confident');
+  });
+});
+
 describe('EarlierPhrases', () => {
   const phrase = (startSeconds: number, durationSeconds: number) => ({
     samples: new Float32Array(durationSeconds * SAMPLE_RATE).fill(startSeconds),
@@ -359,6 +555,17 @@ describe('pageStarts', () => {
 
   test('keeps a caption that fits whole', () => {
     expect(pages('Si ta vie est tracée', 30)).toEqual(['Si ta vie est tracée']);
+  });
+
+  test('breaks between words in languages without spaces', () => {
+    const japanese = '今日はとてもいい天気ですね。今日はとてもいい天気ですね。今日はとてもいい天気ですね。今日はとてもいい天気ですね。今日はとてもいい天気ですね。はい';
+    expect(japanese).toHaveLength(72);
+    expect(pages(japanese, 50)).toEqual(['今日はとてもいい天気ですね。今日はとてもいい天気ですね。今日はとてもいい', '天気ですね。今日はとてもいい天気ですね。今日はとてもいい天気ですね。はい']);
+    expect(pages('ภาษาไทยไม่มีช่องว่างระหว่างคำ', 20)).toEqual(['ภาษาไทยไม่มีช่อง', 'ว่างระหว่างคำ']);
+  });
+
+  test('keeps punctuation with its word in languages without spaces', () => {
+    expect(pages('今日は「天気」です。', 5)).toEqual(['今日は', '「天気」', 'です。']);
   });
 
   test('makes pages about equally long', () => {

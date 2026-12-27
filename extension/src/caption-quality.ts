@@ -1,5 +1,6 @@
 import { CONFIDENT } from './language-lock.ts';
 import type { Transcription } from './transcriber.ts';
+import { breaksOf } from './words.ts';
 
 /** 'rejected' text was probably never said. 'garbled' means someone spoke but the words are unusable. */
 export type Verdict = 'confident' | 'uncertain' | 'garbled' | 'rejected';
@@ -10,6 +11,8 @@ export const THRESHOLDS = {
   uncertainLogProbability: -0.7,
   phantomNoSpeech: 0.3,
   wordsPerSecond: 8,
+  // In songs, loops ran at 19 or more, up to the model's limit, and words that were really repeated at about 6 or less.
+  loopTokensPerSecond: 10,
   repeats: 4,
   keptLength: 0.6,
   hintTokens: 5,
@@ -35,8 +38,8 @@ const PHANTOMS = new Set([
 
 const normalize = (text: string) => text.toLowerCase().replace(/^[\s\p{P}♪]+|[\s\p{P}♪]+$/gu, '');
 
-/** True when a run of one to eight tokens repeats back to back, the usual shape of a decoder loop. */
-function isLooping(tokens: number[]): boolean {
+/** True when a run of one to eight tokens repeats back to back, as in a decoder loop, but also in "No, no, no, no, no." */
+export function isLooping(tokens: number[]): boolean {
   for (let size = 1; size <= 8; size++) {
     let matching = 0;
     for (let i = size; i < tokens.length; i++) {
@@ -72,8 +75,8 @@ export function repeatsItself(text: string): boolean {
 }
 
 /** The previous caption helps with punctuation but sometimes makes Whisper stumble. Then it is worth a try without. */
-export const deservesRetry = (result: Transcription, durationSeconds: number): boolean =>
-  repeatsItself(result.text) || judge(result, durationSeconds) === 'garbled';
+export const deservesRetry = (result: Transcription, durationSeconds: number, speed = 1): boolean =>
+  repeatsItself(result.text) || isLooping(result.tokens) || judge(result, durationSeconds, speed) === 'garbled';
 
 /**
  * The tokens to give Whisper as a hint for the next phrase. A tiny caption such as "2." keeps the earlier hint,
@@ -87,29 +90,47 @@ export function nextHint(currentHint: number[], { tokens, givesHint, languagePro
 
 export const isUnusable = (verdict: Verdict): boolean => verdict === 'rejected' || verdict === 'garbled';
 
+/** After earlier phrases, Cohere sometimes begins with the mark that ends the sentence before. An ellipsis is meant. */
+export const withoutStrayMark = (text: string): string => text.replace(/^(?:[\s,;:!?、。，！？]|\.(?!\.))+/u, '');
+
 /** The live words that a caption cut from the start of the same phrase does not include yet. */
 export function wordsAfter(captionText: string, liveText: string): string {
-  const words = (text: string) => text.split(/\s+/).filter(Boolean);
-  return words(liveText).slice(words(captionText).length).join(' ');
+  const words = (text: string) => {
+    const breaks = breaksOf(text);
+    return [0, ...breaks.map(({ next }) => next)]
+      .map((start, i) => ({ word: text.slice(start, breaks[i]?.end), start }))
+      .filter(({ word }) => word !== '');
+  };
+  const rest = words(liveText)[words(captionText).length];
+  return rest ? liveText.slice(rest.start).trim().replace(/\s+/g, ' ') : '';
 }
 
-export function judge(
-  result: Transcription,
-  durationSeconds: number,
-  doubtBelow = THRESHOLDS.uncertainLogProbability,
-): Verdict {
+/** `speed` is how fast the player ran, because people then say more words per second. A loop is as fast as ever. */
+export function judge(result: Transcription, durationSeconds: number, speed = 1): Verdict {
   const text = normalize(result.text);
   if (text === '') return 'rejected';
-  const { noSpeechProbability = 0, averageLogProbability } = result;
+  const { noSpeechProbability = 0, averageLogProbability, doubtBelow, tokens } = result;
   if (
     noSpeechProbability > THRESHOLDS.noSpeech &&
     averageLogProbability < THRESHOLDS.noSpeechLogProbability
   ) {
     return 'rejected';
   }
-  if (isLooping(result.tokens) || text.split(/\s+/).length / durationSeconds > THRESHOLDS.wordsPerSecond) {
-    return noSpeechProbability > THRESHOLDS.phantomNoSpeech ? 'rejected' : 'garbled';
-  }
-  if (result.noSpeechProbability !== undefined && PHANTOMS.has(text)) return noSpeechProbability > THRESHOLDS.phantomNoSpeech ? 'rejected' : 'uncertain';
+  const repeats = isLooping(tokens);
+  const isTooFast =
+    text.split(/\s+/).length / durationSeconds > THRESHOLDS.wordsPerSecond * Math.max(1, speed) ||
+    (repeats && tokens.length / durationSeconds > THRESHOLDS.loopTokensPerSecond);
+  const isOftenInvented = repeats || PHANTOMS.has(text);
+  if ((isOftenInvented || isTooFast) && noSpeechProbability > THRESHOLDS.phantomNoSpeech) return 'rejected';
+  if (isTooFast) return 'garbled';
+  // Only Whisper gives this probability, and only Whisper invents them.
+  if (isOftenInvented && result.noSpeechProbability !== undefined) return 'uncertain';
   return averageLogProbability < doubtBelow ? 'uncertain' : 'confident';
 }
+
+/**
+ * Live words are shown up to a doubt that is the same for every model, because waiting for the end of the phrase would
+ * cost seconds. Those their own model doubts are all dimmed.
+ */
+export const mayShowLive = (result: Transcription, durationSeconds: number, speed: number): boolean =>
+  judge({ ...result, doubtBelow: THRESHOLDS.uncertainLogProbability }, durationSeconds, speed) === 'confident';

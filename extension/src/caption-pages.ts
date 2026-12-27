@@ -1,7 +1,12 @@
+import { breaksOf } from './words.ts';
+
 type Fits = (start: number, end: number) => boolean;
+type Breaks = ReturnType<typeof breaksOf>;
+
+const CLAUSE_END = /(?:[.!?;:,]|[。！？；：，、][」』）】]*)$/;
 
 /** Fills each page as far as it fits, ending after punctuation when that keeps the page at least half full. */
-function greedyStarts(text: string, from: number, fits: Fits): number[] {
+function greedyStarts(text: string, breaks: Breaks, from: number, fits: Fits): number[] {
   const starts: number[] = [];
   let start = from;
   while (start < text.length) {
@@ -9,15 +14,14 @@ function greedyStarts(text: string, from: number, fits: Fits): number[] {
     if (fits(start, text.length)) break;
     let word = -1;
     let clause = -1;
-    for (const { index, 0: gap } of text.slice(start).matchAll(/\s+/g)) {
-      const end = start + index;
-      if (index === 0) continue;
+    for (const { end, next } of breaks) {
+      if (end <= start) continue;
       if (!fits(start, end)) {
-        if (word < 0) word = end + gap.length;
+        if (word < 0) word = next;
         break;
       }
-      word = end + gap.length;
-      if (/[.!?;:,]$/.test(text.slice(start, end))) clause = word;
+      word = next;
+      if (CLAUSE_END.test(text.slice(start, end))) clause = word;
     }
     if (word < 0) break;
     start = clause > start && clause - start >= (word - start) / 2 ? clause : word;
@@ -37,27 +41,26 @@ export function pageStarts(text: string, fits: Fits): number[] {
     if (!known.has(key)) known.set(key, fits(start, end));
     return known.get(key)!;
   };
+  const breaks = breaksOf(text);
   let start = Math.max(0, text.search(/\S/));
-  const pages = greedyStarts(text, start, fit).length;
+  const pages = greedyStarts(text, breaks, start, fit).length;
   const starts: number[] = [];
   for (let left = pages; left > 1; left--) {
     starts.push(start);
     const target = start + (text.length - start) / left;
     let best = -1;
     let bestDistance = Infinity;
-    for (const { index, 0: gap } of text.slice(start).matchAll(/\s+/g)) {
-      const end = start + index;
-      if (index === 0) continue;
+    for (const { end, next } of breaks) {
+      if (end <= start) continue;
       if (!fit(start, end)) break;
-      const next = end + gap.length;
-      if (greedyStarts(text, next, fit).length > left - 1) continue;
-      const distance = Math.abs(next - target) * (/[.!?;:,]$/.test(text.slice(start, end)) ? 0.5 : 1);
+      if (greedyStarts(text, breaks, next, fit).length > left - 1) continue;
+      const distance = Math.abs(next - target) * (CLAUSE_END.test(text.slice(start, end)) ? 0.5 : 1);
       if (distance < bestDistance) {
         best = next;
         bestDistance = distance;
       }
     }
-    start = best > start ? best : (greedyStarts(text, start, fit)[1] ?? text.length);
+    start = best > start ? best : (greedyStarts(text, breaks, start, fit)[1] ?? text.length);
     if (start >= text.length) return starts;
   }
   starts.push(start);

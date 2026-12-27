@@ -1,5 +1,6 @@
 import type { CaptionPart, VoiceTurn } from './messages.ts';
 import type { TimedText } from './transcriber.ts';
+import { wordsOf } from './words.ts';
 
 // Tuned on labelled phone calls and debates.
 const MIN_RUN_SECONDS = 0.3;
@@ -51,12 +52,6 @@ export function audioOf(voice: number, samples: Float32Array, frames: number[]):
 }
 
 const SENTENCE_END = /[.!?…]+["»”)]*\s+|[。！？]+/gu;
-const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
-
-const wordsOf = (text: string) =>
-  [...segmenter.segment(text)]
-    .filter(({ isWordLike }) => isWordLike)
-    .map(({ segment, index }) => ({ word: segment.toLowerCase(), index }));
 
 /** How many words of the caption match best with what was heard of its first part. */
 function wordsHeard(caption: string[], firstPart: string[]): number {
@@ -81,11 +76,14 @@ function wordsHeard(caption: string[], firstPart: string[]): number {
  * Finds when the sentences at voice changes start, for a model that gives no times. `listenUntil` captions the phrase
  * up to a moment, and the words found there show how far the caption had come. Only a sentence start within two words
  * of that place counts, because dashes inside a sentence were wrong twice as often.
+ *
+ * A live caption waits for this. When `enough` aborts, it gets the changes found so far.
  */
 export async function timeSentences(
   text: string,
   turns: VoiceTurn[],
   listenUntil: (seconds: number) => Promise<string>,
+  enough?: AbortSignal,
 ): Promise<TimedText[]> {
   const words = wordsOf(text);
   const sentences = [...text.matchAll(SENTENCE_END)]
@@ -96,7 +94,14 @@ export async function timeSentences(
 
   const times = new Map<number, number>();
   for (const { startSeconds } of turns.slice(1)) {
-    const firstPart = wordsOf(await listenUntil(startSeconds));
+    let heardText: string;
+    try {
+      heardText = await listenUntil(startSeconds);
+    } catch (error) {
+      if (!enough?.aborted || error !== enough.reason) throw error;
+      break;
+    }
+    const firstPart = wordsOf(heardText);
     const heard = wordsHeard(words.map(({ word }) => word), firstPart.map(({ word }) => word));
     const distance = ({ word }: { word: number }) => Math.abs(word - heard);
     const nearest = sentences.reduce((a, b) => (distance(b) < distance(a) ? b : a));

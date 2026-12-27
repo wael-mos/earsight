@@ -1,5 +1,6 @@
 import * as ort from 'onnxruntime-web/webgpu';
 import { cohere_features } from '../../rust-dsp/pkg/dsp_core.js';
+import { withoutStrayMark } from './caption-quality.ts';
 import { createPieceDetokenizer, type PieceTokenizer } from './detokenizer.ts';
 import { join } from './earlier-phrases.ts';
 import { cutLike } from './later-sound.ts';
@@ -87,7 +88,7 @@ export class CohereWebGpu implements Transcriber {
         averageLogProbability = sum / Math.max(1, kept);
       }
       return {
-        text: this.detokenize(tokens).trim(),
+        text: withoutStrayMark(this.detokenize(tokens)).trim(),
         segments: undefined,
         tokens,
         givesHint: false,

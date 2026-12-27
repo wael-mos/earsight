@@ -2,6 +2,8 @@
 const SAME_VOICE = 0.475;
 /** Enough to pick the closest voice for a few words, which never match as well as a whole phrase. */
 const SIMILAR_VOICE = 0.3;
+// Shorter speech says too little about a voice to remember it.
+const MIN_LEARN_SECONDS = 1;
 
 const dot = (a: Float32Array, b: Float32Array) => a.reduce((sum, value, i) => sum + value * b[i]!, 0);
 
@@ -17,6 +19,11 @@ export class VoiceTracker {
 
   reset(): void {
     this.voices = [];
+  }
+
+  /** The voice in so many seconds of speech, or undefined when they are too few to tell. */
+  identify(embedding: Float32Array, speechSeconds: number, taken?: ReadonlySet<number | undefined>): number | undefined {
+    return speechSeconds < MIN_LEARN_SECONDS ? this.guess(embedding, taken) : this.learn(embedding, taken);
   }
 
   /** The known voice that matches, if any. `taken` holds voices that it cannot be. */

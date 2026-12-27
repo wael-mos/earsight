@@ -1,6 +1,7 @@
 import { gapBetween, join, pauseBetween, type Sound } from './earlier-phrases.ts';
 import type { SpeechSegment } from './messages.ts';
 import { SAMPLE_RATE } from './recent-audio.ts';
+import { HAN_AND_KANA } from './words.ts';
 
 const LATER_SECONDS = 4;
 const MAX_GAP_SECONDS = 2;
@@ -32,7 +33,7 @@ export async function soundAfter(
   return parts.length > 0 ? join(parts) : undefined;
 }
 
-const UNSPACED = String.raw`[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]`;
+const UNSPACED = `[${HAN_AND_KANA}]`;
 /** Chinese and Japanese put no spaces between words, so there every character counts as a word. */
 const WORD = new RegExp(String.raw`${UNSPACED}|(?:(?!${UNSPACED})[\p{L}\p{M}\p{N}])+(?:['’](?:(?!${UNSPACED})[\p{L}\p{M}\p{N}])+)*`, 'gu');
 const ENDS_WORD = new RegExp(String.raw`(?:\s|${UNSPACED})$`, 'u');
