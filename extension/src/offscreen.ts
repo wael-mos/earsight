@@ -209,7 +209,7 @@ class Session {
 
   redetect(): void {
     this.captioner.redetect();
-    this.ahead?.captioner.redetect();
+    this.ahead?.redetect();
   }
 
   /** The page of the tab hands over sound that has not been played yet. */

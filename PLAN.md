@@ -140,6 +140,7 @@ Offscreen documents only get `chrome.runtime`, so captions go through the servic
 - In automatic mode Whisper names the language and Cohere writes the caption, so both are loaded. When the language is unsure, Whisper writes it.
 - Both take the audio itself and compute their own features.
 - Cohere takes no hint from the previous caption and gives no times, no-speech probability or language.
+- Only lines that Cohere wrote are improved with the sound after them, see "Better words from the sound after a line".
 
 ### Whisper (`whisper-webgpu.ts`)
 
@@ -189,6 +190,15 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 - Players off the page: some sites play from an element that is not in the document, where captions could not find it. The page script moves it into a hidden `<earsight-media>` element.
 - YouTube is read ahead from the manifest. Any other site is asked about the first time captions start there, together with the sites of the frames in the page. Once allowed, the page script is registered for them (`registerContentScripts`, world `MAIN`, `document_start`) and works from the next page on. When captions start in a page without it, it is added at once, which the Start click allows for that tab, and reads what the player loads from then on. If the player goes on with sound it loaded before, a hint asks the viewer to reload the page. Asking for all sites at install would bring the browser's "read and change all your data" warning.
 - Measured 2026-12-24 on 3 Jam-ALT songs (English, French, Spanish) as fragmented MP4 in an audio element, against the same file played as a plain audio source and captioned live: lines shown before they are sung 149 of 151 against 44 of 152; median 3.2 s early against 3.0 s late; wrong words 9.2% against 9.0%.
+
+### Better words from the sound after a line (`later-sound.ts`, `ahead-listener.ts`)
+
+- A line is cut at a pause or after 8 s, so its last words are often hard to make out without what follows. Sound read ahead has that already. So each line is written at once as before, and later again together with up to 4 s of the phrases after it. The caption is then cut back to the words of the line, by comparing it with the first version.
+- First versions always come first. A line gets its better words only while no phrase waits to be written, and a new phrase interrupts that. Only a step of the model that already runs cannot be stopped. Lines that start more than 30 s before the newest phrase have probably begun, and keep their first version.
+- A better version is written after the final words of the lines before it, and the lines after it profit from it in turn. Without that, more than half of the gain was lost: 1,364 wrong words instead of 1,300.
+- Better words are shown when their line begins. Words on screen never change, and a line that is over does not come back.
+- Live captions and protected music are not improved, because the sound after a line does not exist yet when they need it.
+- Measured 2026-12-26 on 24 Jam-ALT songs in automatic mode, when every line is improved as late as possible: wrong words 19.9% before (1,423 of 7,167) and 18.1% with better words (1,300). 21 songs got better and 2 worse. On 21 fast songs, with the language given, 26.2% (3,028 of 11,539) and 25.2% (2,903): 17 better, 3 worse. On speech, 72 clips, 4.9% (449 of 9,081) and 4.8% (437), which could be chance. 8 s of later sound were no better than 4 s, and later sound for the music remover did not help.
 
 ### Getting ahead of protected music (`head-start.ts`, `delay-line.ts`, `delayed-captions.ts`)
 

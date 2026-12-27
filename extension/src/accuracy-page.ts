@@ -2,7 +2,8 @@
 // captions every phrase the way offscreen.ts captions finished ones, without the live words.
 import type { LoadedModels } from './caption-models.ts';
 import { isUnusable } from './caption-quality.ts';
-import { Captioner } from './captioner.ts';
+import { Captioner, type Written } from './captioner.ts';
+import { AHEAD_SECONDS } from './earlier-phrases.ts';
 import { loadInto } from './load-transcriber.ts';
 import type { SpeechSegment, SpeechWorkerCommand, SpeechWorkerEvent } from './messages.ts';
 import { modelsFor, type ModelName } from './models.ts';
@@ -100,19 +101,25 @@ interface Clip {
   language?: string;
 }
 
-async function captionAll<T extends Clip>(modelsUrl: string, choice: ModelName, clips: T[], phrasesOf: (clip: T) => Promise<SpeechSegment[]>) {
+async function captionAll<T extends Clip>(
+  modelsUrl: string,
+  choice: ModelName,
+  clips: T[],
+  phrasesOf: (clip: T) => Promise<SpeechSegment[]>,
+  ahead = false,
+) {
   const loaded = await loadModels(modelsUrl, choice, clips.map(({ language }) => language));
   const musicRemover = new MusicRemover();
   await musicRemover.load();
   const captions = [];
-  for (const clip of clips) captions.push(await captionPhrases(loaded, musicRemover, choice, clip.language, await phrasesOf(clip)));
+  for (const clip of clips) captions.push(await captionPhrases(loaded, musicRemover, choice, clip.language, await phrasesOf(clip), ahead));
   for (const transcriber of Object.values(loaded)) await transcriber.release();
   return captions;
 }
 
-/** Clips without a language are captioned in automatic mode. */
-export function captionClips(modelsUrl: string, choice: ModelName, clips: Clip[]) {
-  return captionAll(modelsUrl, choice, clips, ({ url }) => cutIntoPhrases(url));
+/** Clips without a language are captioned in automatic mode. With `ahead`, as sound read ahead is, when every phrase is improved as late as possible. */
+export function captionClips(modelsUrl: string, choice: ModelName, clips: Clip[], ahead = false) {
+  return captionAll(modelsUrl, choice, clips, ({ url }) => cutIntoPhrases(url), ahead);
 }
 
 /** Lab use: captions the given stretches (start and length in seconds), to tell what detection misses from what the caption model cannot read. */
@@ -120,26 +127,42 @@ export function captionSpans(modelsUrl: string, choice: ModelName, clips: (Clip 
   return captionAll(modelsUrl, choice, clips, ({ url, spans, removeMusic }) => cutSpans(url, spans, removeMusic));
 }
 
+const textOf = ({ result, verdict }: Written) => (isUnusable(verdict) ? '' : result.text);
+
 async function captionPhrases(
   loaded: LoadedModels,
   musicRemover: MusicRemover,
   choice: ModelName,
   chosen: string | undefined,
   phrases: SpeechSegment[],
+  ahead: boolean,
 ) {
   const captioner = new Captioner(loaded, musicRemover, chosen ? { model: choice, language: chosen } : { model: choice });
+  const firsts: { written: Written; firstMs: number }[] = [];
+  const writeUntil = async (seconds: number) => {
+    for (const phrase of phrases.slice(firsts.length)) {
+      if (phrase.startSeconds > seconds) return;
+      const startedAt = performance.now();
+      const written = await captioner.write(phrase);
+      captioner.remember(written, written.verdict);
+      firsts.push({ written, firstMs: performance.now() - startedAt });
+    }
+  };
   const captions = [];
-  for (const phrase of phrases) {
+  for (const [index, phrase] of phrases.entries()) {
+    await writeUntil(phrase.startSeconds + (ahead ? AHEAD_SECONDS : 0));
+    const { written, firstMs } = firsts[index]!;
     const startedAt = performance.now();
-    const written = await captioner.write(phrase);
-    const { result, verdict, retried } = written;
-    captioner.remember(written, verdict);
+    const better = ahead ? await captioner.improve(written, phrases.slice(index + 1)) : undefined;
+    if (better) captioner.correct(better);
+    const { result, verdict, retried } = better ?? written;
     const { language, averageLogProbability } = result;
-    const text = isUnusable(verdict) ? '' : result.text;
-    const ms = performance.now() - startedAt;
+    const text = textOf(better ?? written);
+    const ms = firstMs + performance.now() - startedAt;
     const { startSeconds, durationSeconds } = phrase;
     const withMusic = phrase.withMusic !== undefined;
-    captions.push({ startSeconds, durationSeconds, withMusic, verdict, retried, ms, language, averageLogProbability, text });
+    const firstText = ahead ? textOf(written) : undefined;
+    captions.push({ startSeconds, durationSeconds, withMusic, verdict, retried, ms, language, averageLogProbability, text, firstText });
   }
   return captions;
 }

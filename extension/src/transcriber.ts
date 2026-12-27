@@ -16,6 +16,8 @@ export interface TranscribeRequest {
   previousTokens: number[];
   /** Only Cohere uses it. */
   earlier?: Earlier | undefined;
+  /** The sound goes on after the phrase, which was captioned like this. Only the words of the phrase are returned. Only Cohere uses it. */
+  keepLike?: string;
   /** Aborting makes `transcribe` reject with the abort reason as soon as it can. */
   signal?: AbortSignal;
 }

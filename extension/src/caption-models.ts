@@ -1,12 +1,18 @@
 import { isUnusable, judge } from './caption-quality.ts';
 import { CONFIDENT, type LanguageGuess, type LanguageProbabilities } from './language-lock.ts';
 import { modelsFor, type ModelName } from './models.ts';
-import type { LanguageDetector, TranscribeRequest, Transcriber, Transcription } from './transcriber.ts';
+import type { Earlier, LanguageDetector, TranscribeRequest, Transcriber, Transcription } from './transcriber.ts';
 
 export interface LoadedModels {
   cohere?: Transcriber;
   turbo?: Transcriber & LanguageDetector;
   small?: Transcriber & LanguageDetector;
+}
+
+export interface Captioned extends Transcription {
+  model: ModelName;
+  /** What it was captioned after, if anything. */
+  earlier: Earlier | undefined;
 }
 
 /** Cohere cannot tell languages apart, so Whisper is loaded whenever the language is not chosen. */
@@ -23,12 +29,15 @@ export async function transcribeWith(
   choice: ModelName,
   { language, probability }: LanguageGuess,
   request: Omit<TranscribeRequest, 'language'>,
-): Promise<Transcription> {
+): Promise<Captioned> {
   const model = choice === 'cohere' && probability < CONFIDENT ? 'turbo' : modelsFor(choice, language)[0];
   let result = await loaded[model]!.transcribe({ ...request, language });
-  const { earlier, durationSeconds } = request;
+  const { durationSeconds } = request;
+  let { earlier } = request;
   if (model === 'cohere' && earlier && isUnusable(judge(result, durationSeconds, result.doubtBelow))) {
-    result = await loaded[model]!.transcribe({ ...request, language, earlier: undefined });
+    request.signal?.throwIfAborted();
+    earlier = undefined;
+    result = await loaded[model]!.transcribe({ ...request, language, earlier });
   }
-  return { ...result, languageProbability: probability };
+  return { ...result, languageProbability: probability, model, earlier };
 }

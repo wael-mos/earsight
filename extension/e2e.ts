@@ -198,7 +198,9 @@ interface EngineEvent {
   preview?: { text: string; latencyMs: number };
   stream?: string;
   startSeconds?: number;
+  endSeconds?: number;
   event?: { caption?: { text: string } };
+  improved?: true;
 }
 
 const clip = await readFile(CLIP);
@@ -209,6 +211,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/clip.wav': ['audio/wav', clip],
   '/clip.m4a': ['audio/mp4', clipMp4],
   '/ahead': ['text/html', AHEAD_PAGE],
+  '/ahead-improved': ['text/html', AHEAD_PAGE],
   '/ahead-mp4': ['text/html', AHEAD_MP4_PAGE],
   '/clip.mp3': ['audio/mpeg', speechMp3.subarray(0, 260_000)],
   '/clip-90s.mp3': ['audio/mpeg', speechMp3.subarray(0, 720_000)],
@@ -312,6 +315,7 @@ async function openPage(url: string) {
 }
 type Page = Awaited<ReturnType<typeof openPage>>;
 
+/** All lines shown so far, one after another. */
 const OVERLAY_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('.panel')?.textContent).join('')`;
 
 async function startCaptions(path = '/', settings: Record<string, unknown> = {}, opened?: Page) {
@@ -344,48 +348,133 @@ async function startCaptions(path = '/', settings: Record<string, unknown> = {},
   return { page, popup };
 }
 
-/** Waits until this many lines are captioned ahead, and returns them in the order of their sound. */
+const isSameLine = (a: EngineEvent, b: EngineEvent) =>
+  a.type === b.type && a.stream === b.stream && a.startSeconds === b.startSeconds;
+
+/** Waits until this many lines are captioned ahead, and returns their last versions in the order of their sound. */
 async function linesAhead(popup: Page, count: number, fits: (line: EngineEvent) => boolean = () => true) {
   const deadline = Date.now() + 30_000;
   for (;;) {
     const events = await popup<EngineEvent[]>('events');
-    const lines = events.filter((event) => event.type === 'upcoming' && fits(event));
+    const versions = events.filter((event) => event.type === 'upcoming' && fits(event));
+    const lines = versions.filter((version, i) => !versions.slice(i + 1).some((later) => isSameLine(later, version)));
     if (lines.length >= count) return lines.sort((a, b) => a.startSeconds! - b.startSeconds!);
     if (Date.now() > deadline) {
       const seen = events
         .filter(({ type }) => type !== 'downloading')
-        .map(({ type, stream = '', startSeconds }) => `${type} ${stream.slice(-4)} ${startSeconds?.toFixed(1) ?? ''}`.trim());
+        .map(({ type, stream = '', startSeconds, improved }) =>
+          `${improved ? 'improved ' : ''}${type} ${stream.slice(-4)} ${startSeconds?.toFixed(1) ?? ''}`.trim(),
+        );
       throw new Error(`${lines.length} of ${count} lines were captioned ahead; seen: ${seen.join(', ')}`);
     }
   }
 }
 const isOf = (stream: string) => (line: EngineEvent) => line.stream === stream;
 
-/** What is on screen once the clip has played this long from this position. */
-const shownAfter = (page: Page, position: number, seconds: number, overlayText = OVERLAY_TEXT) => page<string>(`(async () => {
-  clip.currentTime = ${position};
+/** The clip has two lines, and the page of `/ahead` plays it three times. */
+const LINES_AHEAD = 6;
+
+/** Waits for the better versions of all lines of `/ahead` but the last, and returns the last version of each line. */
+async function improvedLines(popup: Page) {
+  const lines = await linesAhead(popup, LINES_AHEAD, ({ improved }) => !improved);
+  const isBetter = (event: EngineEvent, line: EngineEvent) =>
+    event.improved === true && isSameLine(event, line) && event.endSeconds === line.endSeconds;
+  // No sound follows the last one.
+  const improvable = lines.slice(0, -1);
+  await linesAhead(popup, improvable.length, (event) => improvable.some((line) => isBetter(event, line)));
+  const events = await popup<EngineEvent[]>('events');
+  const early = events.find(
+    (event, i) => event.improved && !events.slice(0, i).some((line) => !line.improved && isBetter(event, line)),
+  );
+  if (early) throw new Error(`better words came without a first version of their line: ${JSON.stringify(early)}`);
+  return linesAhead(popup, LINES_AHEAD);
+}
+
+/** Whether this text has the words of this line. A better version may have come since the line was read. */
+async function hasLine(popup: Page, line: EngineEvent, shown: string) {
+  const versions = (await popup<EngineEvent[]>('events')).filter((event) => isSameLine(event, line));
+  return versions.some(({ event }) => event?.caption && shown.includes(event.caption.text));
+}
+
+/** What has been shown once the clip has played on to this position. */
+const shownAt = (page: Page, position: number, overlayText = OVERLAY_TEXT) => page<string>(`(async () => {
   await clip.play();
-  await new Promise((resolve) => { clip.ontimeupdate = () => { if (clip.currentTime > ${position + seconds}) resolve(); }; });
+  await new Promise((resolve) => { clip.ontimeupdate = () => { if (clip.currentTime > ${position}) resolve(); }; });
   clip.pause();
   return ${overlayText};
 })()`);
 
+/** What has been shown once the clip has played this long from this position. */
+async function shownAfter(page: Page, position: number, seconds: number, overlayText = OVERLAY_TEXT) {
+  await page(`clip.currentTime = ${position}; undefined`);
+  return shownAt(page, position + seconds, overlayText);
+}
+
 /** Sound that is already downloaded has to be captioned before it is heard, and shown when the video gets there. */
-async function checkAhead(path: string, { inFrame = false } = {}) {
+async function checkAhead(path: string, { inFrame = false, improves = false } = {}) {
   const { page, popup } = await startCaptions(path);
   if (inFrame && !(await page<boolean>(`addPlayer('/ahead-mp4')`))) throw new Error('the player frame did not load');
   const overlayText = inFrame ? OVERLAY_TEXT.replace('document.', `document.querySelector('iframe').contentDocument.`) : OVERLAY_TEXT;
-  const lines = await linesAhead(popup, 3);
+  const lines = improves ? await improvedLines(popup) : await linesAhead(popup, 3);
   if (await page<string>(overlayText)) throw new Error('a caption was shown before its time');
   console.log(lines.map(({ startSeconds, event }) => `${startSeconds!.toFixed(1)} s: ${event?.caption?.text}`).join('\n'));
   const first = await shownAfter(page, 0, lines[0]!.startSeconds! + 1, overlayText);
-  if (!first.includes(lines[0]!.event!.caption!.text)) throw new Error(`the first line was not shown in time: ${first}`);
+  if (!(await hasLine(popup, lines[0]!, first))) throw new Error(`the first line was not shown in time: ${first}`);
   const later = lines.at(-1)!;
   const skipped = await shownAfter(page, later.startSeconds! + 0.5, 1, overlayText);
-  if (!skipped.includes(later.event!.caption!.text)) throw new Error(`nothing was shown after a skip: ${skipped}`);
+  // The clip repeats its words, so those shown before the skip must not count.
+  if (!(await hasLine(popup, later, skipped.slice(first.length)))) throw new Error(`nothing was shown after a skip: ${skipped}`);
   const live = (await popup<EngineEvent[]>('events')).filter(({ type }) => type === 'caption' || type === 'preview' || type === 'error');
   if (live.length > 0) throw new Error(`the sound was also captioned live: ${JSON.stringify(live).slice(0, 400)}`);
   console.log(`AHEAD OK (${path}): ${lines.length} lines before playing, shown in time, also after a skip`);
+  await stopCaptions(popup);
+}
+
+/** Sends better words for a line the way the engine does, and waits until the page has dealt with them. */
+function sendImproved(popup: Page, { type, stream, startSeconds, endSeconds, event }: EngineEvent, text: string) {
+  const caption = { ...event!.caption, text, uncertain: false, parts: [{ start: 0 }] };
+  const better = { target: 'ui', type, stream, startSeconds, endSeconds, event: { ...event, caption }, improved: true };
+  return popup(`(async () => {
+    const { state } = await chrome.storage.session.get('state');
+    const inPage = async (func, ...args) =>
+      (await chrome.scripting.executeScript({ target: { tabId: state.tabId }, func, args }))[0].result;
+    // The extension's own listener was there first, so it has run when this one is called.
+    await inPage((text) => {
+      globalThis.improvedArrived = new Promise((resolve) => {
+        setTimeout(() => resolve(false), 10000);
+        chrome.runtime.onMessage.addListener((m) => { if (m.event?.event?.caption?.text === text) resolve(true); });
+      });
+    }, ${JSON.stringify(text)});
+    chrome.runtime.sendMessage(${JSON.stringify(better)});
+    if (!(await inPage(() => globalThis.improvedArrived))) throw new Error('better words did not reach the page');
+  })()`);
+}
+
+/** Better words are shown when their line begins. They never change words on screen or bring back a line that is over. */
+async function checkImproved() {
+  const { page, popup } = await startCaptions('/ahead-improved');
+  // The engine's own better words have all come by then, so they cannot take the place of the ones sent here.
+  const [first, second] = (await improvedLines(popup)) as [EngineEvent, EngineEvent];
+  const onScreen = OVERLAY_TEXT.replace('.panel', '.phrases');
+  let shown = await shownAfter(page, first.startSeconds!, 1);
+  const words = await page<string>(onScreen);
+  if (!(await hasLine(popup, first, words))) throw new Error(`the first line is not on screen: ${words}`);
+  const expectNew = (now: string, expected: string, when: string) => {
+    if (now !== shown + expected) throw new Error(`${when}, "${expected}" should be new on screen: ${now}; before: ${shown}`);
+    shown = now;
+  };
+
+  await sendImproved(popup, first, 'Other words');
+  await sendImproved(popup, second, 'Better words');
+  const wordsNow = await page<string>(onScreen);
+  if (wordsNow !== words) throw new Error(`the words on screen changed from "${words}" to "${wordsNow}"`);
+  expectNew(await shownAt(page, second.startSeconds! + 1), 'Better words', 'in the second line');
+  expectNew(await shownAfter(page, first.startSeconds!, 1), 'Other words', 'after a skip back');
+  expectNew(await shownAt(page, second.startSeconds!), 'Better words', 'after the first line');
+  await sendImproved(popup, first, 'Late words');
+  // Playing on gives the page time to show them, if it wrongly would.
+  expectNew(await shownAt(page, second.startSeconds! + 1), '', 'after better words for a line that is over');
+  console.log('IMPROVED OK: better words wait for their line to begin, also after a skip back');
   await stopCaptions(popup);
 }
 
@@ -397,7 +486,7 @@ async function checkNextTrack() {
   const second = await page<string>(`playTrack('audio/mpeg', '/clip.mp3')`);
   const line = (await linesAhead(popup, 1, isOf(second)))[0]!;
   const shown = await shownAfter(page, line.startSeconds!, 1);
-  if (!shown.includes(line.event!.caption!.text)) throw new Error(`the second track's line was not shown: ${shown}`);
+  if (!(await hasLine(popup, line, shown))) throw new Error(`the second track's line was not shown: ${shown}`);
   console.log(`NEXT TRACK OK: ${line.event!.caption!.text}`);
   await stopCaptions(popup);
 }
@@ -786,11 +875,12 @@ try {
   console.log(`E2E OK: ready ${Date.now() - restartedAt} ms after a browser restart, nothing downloaded`);
   await stopCaptions(restarted);
   await checkOpenPage(opened);
-  await checkAhead('/ahead');
+  await checkAhead('/ahead', { improves: true });
   await checkAhead('/ahead-mp4');
   await checkAhead('/ahead-mp3');
   await checkAhead('/ahead-frame', { inFrame: true });
   await checkAhead('/ahead-file');
+  await checkImproved();
   await checkNextTrack();
   await checkTwoFrames();
   await checkFrameLanguage();

@@ -1,14 +1,13 @@
 import { AheadFile } from './ahead-file.ts';
 import { AheadPlan } from './ahead-plan.ts';
 import type { ReaderMessage } from './ahead-reader.ts';
+import { EARLY_SECONDS } from './delayed-captions.ts';
 import type { AheadCommand, EngineEvent, FilePart } from './messages.ts';
 
 type Upcoming = Extract<EngineEvent, { type: 'upcoming' }>;
 type Refused = Extract<EngineEvent, { type: 'ahead-refused' }>;
 type Player = Pick<HTMLMediaElement, 'paused' | 'ended' | 'muted' | 'currentSrc'>;
 
-/** Lines appear a moment early, so that there is time to read them before singing. */
-const EARLY_SECONDS = 0.5;
 /** A caption that comes later than this after its line has been heard is only for a skip back. */
 const LATE_SECONDS = 3;
 /** Enough for a video and the adverts around it. */
@@ -103,9 +102,20 @@ export class AheadFeeder {
     }
   }
 
-  onUpcoming({ stream: name, startSeconds, endSeconds, event }: Upcoming): void {
+  onUpcoming({ stream: name, startSeconds, endSeconds, event, improved }: Upcoming): void {
     const stream = this.streams.get(name);
     if (!this.running || !stream) return;
+    const cueStart = Math.max(0, startSeconds - EARLY_SECONDS);
+    const showUntilEnd = () => {
+      const { video } = this.current ?? {};
+      this.show(event, video ? (endSeconds - video.currentTime) / video.playbackRate : 0);
+    };
+    if (improved) {
+      // Only for when the line begins, because words on screen must not change and a line that is over must not come back.
+      const known = stream.cues.find(({ startTime, endTime }) => startTime === cueStart && endTime === endSeconds);
+      if (known) known.onenter = showUntilEnd;
+      return;
+    }
     stream.plan.captioned(endSeconds);
     const isSameLine = (cue: VTTCue) => {
       const shared = Math.min(cue.endTime, endSeconds) - Math.max(cue.startTime, startSeconds);
@@ -114,11 +124,7 @@ export class AheadFeeder {
     const video = this.current?.stream === stream ? this.current.video : undefined;
     const track = video && this.trackOf(video);
     for (const old of stream.cues.filter(isSameLine)) track?.removeCue(old);
-    const cue = new VTTCue(Math.max(0, startSeconds - EARLY_SECONDS), endSeconds, '');
-    const showUntilEnd = () => {
-      const { video } = this.current ?? {};
-      this.show(event, video ? (endSeconds - video.currentTime) / video.playbackRate : 0);
-    };
+    const cue = new VTTCue(cueStart, endSeconds, '');
     cue.onenter = showUntilEnd;
     stream.cues = [...stream.cues.filter((old) => !isSameLine(old)), cue];
     track?.addCue(cue);

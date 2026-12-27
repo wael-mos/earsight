@@ -2,6 +2,7 @@ import * as ort from 'onnxruntime-web/webgpu';
 import { cohere_features } from '../../rust-dsp/pkg/dsp_core.js';
 import { createPieceDetokenizer, type PieceTokenizer } from './detokenizer.ts';
 import { join } from './earlier-phrases.ts';
+import { cutLike } from './later-sound.ts';
 import type { ModelFiles } from './model-cache.ts';
 import { SAMPLE_RATE } from './recent-audio.ts';
 import type { TranscribeRequest, Transcriber, Transcription } from './transcriber.ts';
@@ -68,7 +69,7 @@ export class CohereWebGpu implements Transcriber {
     return cohere;
   }
 
-  async transcribe({ samples, durationSeconds, language, earlier, signal }: TranscribeRequest): Promise<Transcription> {
+  async transcribe({ samples, durationSeconds, language, earlier, keepLike, signal }: TranscribeRequest): Promise<Transcription> {
     const languageToken = this.config.languages[language];
     if (!languageToken) throw new Error(`This model does not know the language "${language}".`);
     const features = cohere_features(earlier ? join([earlier.samples, samples]) : samples);
@@ -77,7 +78,14 @@ export class CohereWebGpu implements Transcriber {
     })) as Tensors;
     try {
       const written = [languageToken, ...(earlier?.tokens ?? [])];
-      const { tokens, averageLogProbability } = await this.decode(heard, written, durationSeconds, signal);
+      const decoded = await this.decode(heard, written, durationSeconds, signal);
+      let { tokens, averageLogProbability } = decoded;
+      const kept = keepLike === undefined ? tokens.length : cutLike(tokens, this.detokenize, keepLike);
+      if (kept < tokens.length) {
+        tokens = tokens.slice(0, kept);
+        const sum = decoded.logProbabilities.slice(0, kept).reduce((total, value) => total + value, 0);
+        averageLogProbability = sum / Math.max(1, kept);
+      }
       return {
         text: this.detokenize(tokens).trim(),
         segments: undefined,
@@ -111,6 +119,7 @@ export class CohereWebGpu implements Transcriber {
     const { decoder_start_token_id: start, eos_token_id: end, prefix, modes } = this.config;
     const limit = Math.ceil(durationSeconds * TOKENS_PER_SECOND) + EXTRA_TOKENS;
     const tokens: number[] = [];
+    const logProbabilities: number[] = [];
     let logProbability = 0;
     let input = [start, ...prefix, modes.verbatim, ...written];
     let cache = this.emptyCache();
@@ -126,12 +135,13 @@ export class CohereWebGpu implements Transcriber {
         logProbability += next.logProbability;
         if (next.token === end) break;
         tokens.push(next.token);
+        logProbabilities.push(next.logProbability);
         input = [next.token];
       }
     } finally {
       disposeAll(cache);
     }
-    return { tokens, averageLogProbability: logProbability / (tokens.length + 1) };
+    return { tokens, logProbabilities, averageLogProbability: logProbability / (tokens.length + 1) };
   }
 
   private emptyCache(): Tensors {

@@ -1,12 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { choosePlayer } from './ahead-feeder.ts';
 import { AheadFile, partOf } from './ahead-file.ts';
-import { mayTakeOver } from './ahead-listener.ts';
+import { AheadListener, mayTakeOver } from './ahead-listener.ts';
 import { AheadPlan } from './ahead-plan.ts';
 import { aheadScripts, siteToAsk } from './ahead-sites.ts';
+import type { Captioner, Written } from './captioner.ts';
+import type { EngineEvent, SpeechSegment, SpeechWorkerEvent } from './messages.ts';
 import { Mp3FileSound, Mp3Sound } from './mp3-sound.ts';
 import { Mp4FileSound } from './mp4-file-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
+import type { Voices } from './voices.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
 const element = (id: number[], data: number[]) => [...id, 0x40 | (data.length >> 8), data.length & 255, ...data];
@@ -262,6 +265,147 @@ test('a player takes over when it starts, or when the present one does not play'
   expect(mayTakeOver(start(false), { playing: false })).toBe(true);
   expect(mayTakeOver(start(true), { playing: true })).toBe(true);
   expect(mayTakeOver({ playing: true, continues: true }, { playing: false })).toBe(false);
+});
+
+describe('AheadListener', () => {
+  const { Worker, OfflineAudioContext } = globalThis;
+  afterAll(() => void Object.assign(globalThis, { Worker, OfflineAudioContext }));
+
+  /**
+   * Lines are named after their start. The captioner begins one version after the other, and waits for `finish` or `fail`.
+   * The last step of a model runs to its end although it was interrupted, as without `stopsAtOnce`.
+   */
+  const listen = ({ stopsAtOnce = true } = {}) => {
+    const worker = { onmessage: (_: { data: SpeechWorkerEvent }) => {}, postMessage() {}, terminate() {} };
+    const sound = { numberOfChannels: 2, getChannelData: () => new Float32Array() };
+    const newWorker = function () { return worker; };
+    const newDecoder = function () { return { decodeAudioData: async () => sound }; };
+    Object.assign(globalThis, { Worker: newWorker, OfflineAudioContext: newDecoder });
+
+    let begun = Promise.withResolvers<{ text: string; finish: () => void; fail: (error: Error) => void }>();
+    const version = async (text: string, segment: SpeechSegment, signal?: AbortSignal) => {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      if (stopsAtOnce) signal?.addEventListener('abort', () => reject(signal.reason));
+      begun.resolve({ text, finish: resolve, fail: reject });
+      await promise;
+      return { segment, result: { text }, verdict: 'confident' };
+    };
+    const corrected: string[] = [];
+    const captioner = {
+      ...{ learnLanguage: async () => {}, split: async () => [], remember() {}, interrupt() {}, redetect() {} },
+      correct: ({ result }: Written) => void corrected.push(result.text),
+      write: (heard: SpeechSegment) => version(`first ${heard.startSeconds}`, heard),
+      improve: ({ segment }: Written, _: unknown, signal: AbortSignal) => version(`better ${segment.startSeconds}`, segment, signal),
+    } as unknown as Captioner;
+    const begin = async () => {
+      const version = await begun.promise;
+      begun = Promise.withResolvers();
+      return version;
+    };
+    const finish = async (...texts: string[]) => {
+      for (const expected of texts) {
+        const { text, finish } = await begin();
+        expect(text).toBe(expected);
+        finish();
+      }
+    };
+
+    const published: string[] = [];
+    const publish = (event: EngineEvent) =>
+      void (event.type === 'upcoming' && event.event.type === 'caption' && published.push(event.event.caption.text));
+    const voices = { identify: async () => [] } as unknown as Voices;
+    const hooks = { withModels: (task: () => Promise<void>) => task(), failed: (error: unknown) => void published.push(String(error)) };
+    const listener = new AheadListener('song', captioner, voices, publish, hooks);
+    const tell = (data: SpeechWorkerEvent) => worker.onmessage({ data });
+    const speak = (...starts: number[]) => {
+      const phrase = { samples: new Float32Array(), durationSeconds: 2, capped: false, detectedAt: 0 };
+      for (const startSeconds of starts) tell({ type: 'speech', segment: { ...phrase, startSeconds } });
+    };
+    return { listener, begin, finish, published, corrected, tell, speak };
+  };
+
+  test('writes every first version before it improves a line, also one that comes meanwhile', async () => {
+    const { begin, finish, published, corrected, speak } = listen();
+    speak(10, 12, 14);
+    await finish('first 10', 'first 12', 'first 14');
+    expect((await begin()).text).toBe('better 10');
+    speak(16);
+    await finish('first 16', 'better 10', 'better 12');
+    expect((await begin()).text).toBe('better 14');
+    expect(published).toEqual(['first 10', 'first 12', 'first 14', 'first 16', 'better 10', 'better 12']);
+    expect(corrected).toEqual(['better 10', 'better 12']);
+  });
+
+  test('improves nothing from before a skip', async () => {
+    const { listener, begin, finish, published, corrected, tell, speak } = listen();
+    const skipTo = (startSeconds: number) =>
+      listener.hear({ stream: 'song', init: '', bytes: '', startSeconds, playing: true, continues: false });
+    skipTo(10);
+    speak(0, 2);
+    await finish('first 10', 'first 12');
+    expect((await begin()).text).toBe('better 10');
+    skipTo(20);
+    tell({ type: 'abandoned' });
+    speak(0, 2);
+    await finish('first 20', 'first 22');
+    expect((await begin()).text).toBe('better 20');
+    expect(published).toEqual(['first 10', 'first 12', 'first 20', 'first 22']);
+
+    speak(4);
+    const old = await begin();
+    expect(old.text).toBe('first 24');
+    skipTo(30);
+    tell({ type: 'abandoned' });
+    speak(0, 2);
+    old.finish();
+    await finish('first 30', 'first 32');
+    expect((await begin()).text).toBe('better 30');
+    expect(corrected).toEqual([]);
+  });
+
+  test('improves nothing from before a new language search', async () => {
+    const { listener, begin, finish, speak } = listen();
+    speak(10, 12);
+    await finish('first 10', 'first 12');
+    expect((await begin()).text).toBe('better 10');
+    listener.redetect();
+    speak(14, 16);
+    await finish('first 14', 'first 16');
+    expect((await begin()).text).toBe('better 14');
+  });
+
+  test('reports an error of the improving once', async () => {
+    const { listener, begin, finish, published, speak } = listen();
+    speak(10, 12);
+    await finish('first 10', 'first 12');
+    (await begin()).fail(new Error('broken'));
+    await listener.close();
+    expect(published).toEqual(['first 10', 'first 12', 'Error: broken']);
+  });
+
+  test('stops improving when it is paused or closed', async () => {
+    for (const stop of ['pause', 'close'] as const) {
+      const { listener, begin, finish, published, speak } = listen();
+      speak(10, 12);
+      await finish('first 10', 'first 12');
+      expect((await begin()).text).toBe('better 10');
+      await listener[stop]();
+      await listener.close();
+      expect(published).toEqual(['first 10', 'first 12']);
+    }
+  });
+
+  test('drops better words that are finished after a pause', async () => {
+    const { listener, begin, finish, published, corrected, speak } = listen({ stopsAtOnce: false });
+    speak(10, 12);
+    await finish('first 10', 'first 12');
+    const old = await begin();
+    listener.pause();
+    old.finish();
+    await listener.close();
+    expect(published).toEqual(['first 10', 'first 12']);
+    expect(corrected).toEqual([]);
+  });
 });
 
 describe('AheadPlan', () => {

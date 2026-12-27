@@ -1,6 +1,15 @@
 import { isUnusable } from './caption-quality.ts';
-import type { Captioner } from './captioner.ts';
-import type { AheadSound, EngineEvent, SpeechSegment, SpeechWorkerCommand, SpeechWorkerEvent, VoiceTurn } from './messages.ts';
+import type { Captioner, Written } from './captioner.ts';
+import { AHEAD_SECONDS } from './earlier-phrases.ts';
+import type {
+  AheadSound,
+  CaptionPart,
+  EngineEvent,
+  SpeechSegment,
+  SpeechWorkerCommand,
+  SpeechWorkerEvent,
+  VoiceTurn,
+} from './messages.ts';
 import { startSpeechWorker } from './start-speech-worker.ts';
 import type { Voices } from './voices.ts';
 
@@ -15,6 +24,14 @@ interface Hooks {
 interface Phrase {
   segment: SpeechSegment;
   turns: Promise<VoiceTurn[]>;
+}
+
+/** A phrase with its first version, which may still get better words. */
+interface Line {
+  heard: SpeechSegment;
+  written: Written;
+  turns: VoiceTurn[];
+  parts: CaptionPart[];
 }
 
 /**
@@ -41,6 +58,10 @@ export class AheadListener {
   /** The page hands over at most half a minute ahead, so this stays short. */
   private waiting: Phrase[] = [];
   private captioning: Promise<void> | undefined;
+  /** In the order of the video, from the first one to improve. The ones after a line are the sound that follows it. */
+  private lines: Line[] = [];
+  /** Stops the improving that runs now, if any. */
+  private improving = new AbortController();
   private unreadable = false;
 
   constructor(
@@ -87,10 +108,17 @@ export class AheadListener {
     this.abandon();
   }
 
+  /** Finds the language again. */
+  redetect(): void {
+    this.dropLines();
+    this.captioner.redetect();
+  }
+
   async close(): Promise<void> {
     this.active = false;
     this.stretch++;
     this.waiting = [];
+    this.dropLines();
     this.worker.terminate();
     await this.captioning;
   }
@@ -105,11 +133,18 @@ export class AheadListener {
   private abandon(): void {
     this.stretch++;
     this.waiting = [];
+    this.dropLines();
     this.captioner.interrupt();
     if (!this.listening) return;
     this.listening = false;
     this.abandoned++;
     this.tell({ type: 'abandon' });
+  }
+
+  /** They keep their first version. */
+  private dropLines(): void {
+    this.lines = [];
+    this.improving.abort();
   }
 
   private onWorkerEvent(event: SpeechWorkerEvent): void {
@@ -119,13 +154,17 @@ export class AheadListener {
     if (event.type !== 'speech' || this.abandoned > 0) return;
     const segment = { ...event.segment, startSeconds: this.startSeconds + event.segment.startSeconds };
     this.waiting.push({ segment, turns: this.voices.identify(segment) });
+    // A first version never waits for better words of another line, which gets them later.
+    this.improving.abort();
     this.captioning ??= this.captionAll()
       .catch((error: unknown) => this.hooks.failed(error))
       .finally(() => (this.captioning = undefined));
   }
 
   private async captionAll(): Promise<void> {
-    while (this.waiting.length > 0) await this.hooks.withModels(() => this.captionNext());
+    while (this.waiting.length > 0 || this.lines.length > 1) {
+      await this.hooks.withModels(() => (this.waiting.length > 0 ? this.captionNext() : this.improveNext()));
+    }
   }
 
   private async captionNext(): Promise<void> {
@@ -136,14 +175,49 @@ export class AheadListener {
   }
 
   private async caption({ segment: heard, turns }: Phrase): Promise<void> {
-    const { stretch } = this;
+    const { stretch, lines } = this;
     const written = await this.captioner.write(heard);
-    const { result, verdict } = written;
-    const { text, language } = result;
-    const { startSeconds, durationSeconds } = heard;
-    const parts = await this.captioner.split(written, await turns);
-    if (stretch === this.stretch) this.captioner.remember(written, verdict);
+    const heardTurns = await turns;
+    const parts = await this.captioner.split(written, heardTurns);
+    if (stretch === this.stretch) this.captioner.remember(written, written.verdict);
+    this.publishLine(written, parts);
+    // Unless the lines were dropped meanwhile.
+    if (lines === this.lines) this.keep({ heard, written, turns: heardTurns, parts });
+  }
+
+  /** Also drops the lines for which better words would come too late, so the list stays short on a slow card. */
+  private keep(line: Line): void {
+    const newest = this.waiting.at(-1)?.segment ?? line.heard;
+    const isInTime = ({ heard }: Line) => heard.startSeconds >= newest.startSeconds - AHEAD_SECONDS;
+    this.lines = [...this.lines, line].filter(isInTime);
+  }
+
+  /** Gives the first line better words, with the sound of the ones after it. If interrupted, it stays the first. */
+  private async improveNext(): Promise<void> {
+    const [line, ...later] = this.lines;
+    // A skip may have dropped them while this waited for the models.
+    if (!line) return;
+    this.improving = new AbortController();
+    const { signal } = this.improving;
+    const { written, turns, parts } = line;
+    try {
+      const better = await this.captioner.improve(written, later.map(({ heard }) => heard), signal);
+      const isSameText = !better || better.result.text === written.result.text;
+      const betterParts = isSameText ? parts : await this.captioner.split(better, turns, signal);
+      signal.throwIfAborted();
+      this.lines.shift();
+      if (!better) return;
+      this.captioner.correct(better);
+      this.publishLine(better, betterParts, true);
+    } catch (error) {
+      if (error !== signal.reason) throw error;
+    }
+  }
+
+  private publishLine({ segment, result, verdict }: Written, parts: CaptionPart[], improved = false): void {
     if (isUnusable(verdict) && verdict !== 'garbled') return;
+    const { text, language } = result;
+    const { startSeconds, durationSeconds } = segment;
     const uncertain = verdict === 'uncertain';
     this.publish({
       target: 'ui',
@@ -159,6 +233,7 @@ export class AheadListener {
               type: 'caption',
               caption: { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs: 0 },
             },
+      ...(improved && { improved }),
     });
   }
 

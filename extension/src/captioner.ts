@@ -1,19 +1,18 @@
-import { detectWith, transcribeWith, type LoadedModels } from './caption-models.ts';
+import { detectWith, transcribeWith, type Captioned, type LoadedModels } from './caption-models.ts';
 import { deservesRetry, isUnusable, judge, nextHint, type Verdict } from './caption-quality.ts';
-import { EarlierPhrases } from './earlier-phrases.ts';
+import { EarlierPhrases, join, type Sound } from './earlier-phrases.ts';
 import { LanguageLock, type LanguageGuess } from './language-lock.ts';
+import { soundAfter } from './later-sound.ts';
 import type { CaptionPart, EngineSettings, SpeechSegment, VoiceTurn } from './messages.ts';
 import type { MusicRemover } from './music-remover.ts';
 import { SAMPLE_RATE } from './recent-audio.ts';
 import type { Transcription } from './transcriber.ts';
 import { splitCaption, timeSentences } from './voice-changes.ts';
 
-type Sound = Pick<SpeechSegment, 'samples' | 'startSeconds' | 'durationSeconds'>;
-
 export interface Written {
   /** The phrase as the model heard it. */
   segment: SpeechSegment;
-  result: Transcription;
+  result: Captioned;
   verdict: Verdict;
   retried: boolean;
 }
@@ -22,12 +21,13 @@ export interface Written {
 export class Captioner {
   private readonly lock: LanguageLock;
   private learned = new WeakSet<SpeechSegment>();
+  private readonly cleaned = new WeakMap<SpeechSegment, Promise<SpeechSegment>>();
   private previousTokens: number[] = [];
   private readonly earlierPhrases = new EarlierPhrases();
 
   constructor(
     private readonly loaded: LoadedModels,
-    private readonly musicRemover: MusicRemover,
+    private readonly musicRemover: Pick<MusicRemover, 'clean'>,
     private readonly settings: EngineSettings,
     private readonly onLanguage: (language: string) => void = () => undefined,
   ) {
@@ -55,18 +55,55 @@ export class Captioner {
     if (this.lock.current) this.onLanguage(this.lock.current);
   }
 
+  /** Takes the music out once, however often it is asked, because the music remover takes the sound away. */
+  clean(heard: SpeechSegment): Promise<SpeechSegment> {
+    let segment = this.cleaned.get(heard);
+    if (!segment) {
+      segment = this.musicRemover.clean(heard);
+      this.cleaned.set(heard, segment);
+    }
+    return segment;
+  }
+
   async write(heard: SpeechSegment): Promise<Written> {
     await this.learnLanguage(heard);
     const guess = this.settled() ?? this.lock.guess(new Map());
-    const segment = await this.musicRemover.clean(heard);
+    const segment = await this.clean(heard);
     let result = await this.transcribe(segment, guess);
     const retried = this.previousTokens.length > 0 && deservesRetry(result, segment.durationSeconds);
     if (retried) {
       this.previousTokens = [];
       result = await this.transcribe(segment, guess);
     }
-    const verdict = judge(result, segment.durationSeconds, result.doubtBelow);
-    return { segment, result, verdict: heard.weak && verdict !== 'confident' ? 'rejected' : verdict, retried };
+    return { segment, result, verdict: this.judge(segment, result), retried };
+  }
+
+  /**
+   * Writes a phrase again with the sound of the phrases after it, which makes its words clearer, and after the words
+   * that the ones before it have by now. Undefined when that gives nothing usable. Can come after `remember`.
+   */
+  async improve(written: Written, following: SpeechSegment[], signal?: AbortSignal): Promise<Written | undefined> {
+    const { segment, result, verdict } = written;
+    // Only Cohere can tell which words belong to the phrase.
+    if (isUnusable(verdict) || result.model !== 'cohere') return undefined;
+    const later = await soundAfter(segment, following, (phrase) => this.clean(phrase));
+    if (!later) return undefined;
+    // The encoder cannot be stopped once it runs.
+    signal?.throwIfAborted();
+    // A first version without any was missing them, or came out unusable after them.
+    const earlier = result.earlier && (this.earlierPhrases.before(segment, result.language) ?? result.earlier);
+    const again = await this.loaded.cohere!.transcribe({
+      samples: join([segment.samples, later]),
+      durationSeconds: segment.durationSeconds + later.length / SAMPLE_RATE,
+      language: result.language,
+      previousTokens: [],
+      earlier,
+      keepLike: result.text,
+      ...(signal && { signal }),
+    });
+    const improved = { ...result, ...again, languageProbability: result.languageProbability, earlier };
+    const newVerdict = this.judge(segment, improved);
+    return isUnusable(newVerdict) ? undefined : { ...written, result: improved, verdict: newVerdict };
   }
 
   /** What `transcribe` needs for a phrase that is still being spoken, from which nothing is learned. */
@@ -78,7 +115,7 @@ export class Captioner {
     return { segment, guess };
   }
 
-  transcribe(phrase: Sound, guess: LanguageGuess, signal?: AbortSignal): Promise<Transcription> {
+  transcribe(phrase: Sound, guess: LanguageGuess, signal?: AbortSignal): Promise<Captioned> {
     return transcribeWith(this.loaded, this.settings.model, guess, {
       samples: phrase.samples,
       durationSeconds: phrase.durationSeconds,
@@ -88,12 +125,13 @@ export class Captioner {
     });
   }
 
-  /** Finds who says which part. Must come before `remember`. */
-  async split({ segment, result }: Written, turns: VoiceTurn[]): Promise<CaptionPart[]> {
+  /** Finds who says which part. For a first version it must come before `remember`, which changes the hint for Whisper. */
+  async split({ segment, result }: Written, turns: VoiceTurn[], signal?: AbortSignal): Promise<CaptionPart[]> {
     const listenUntil = async (seconds: number) => {
+      signal?.throwIfAborted();
       const samples = segment.samples.subarray(0, Math.round(seconds * SAMPLE_RATE));
       const firstPart = { samples, startSeconds: segment.startSeconds, durationSeconds: seconds };
-      return (await this.transcribe(firstPart, { language: result.language, probability: 1 })).text;
+      return (await this.transcribe(firstPart, { language: result.language, probability: 1 }, signal)).text;
     };
     const segments = result.segments ?? (await timeSentences(result.text, turns, listenUntil));
     return splitCaption(segments, turns, segment.durationSeconds);
@@ -103,6 +141,16 @@ export class Captioner {
   remember({ segment, result }: Written, verdict: Verdict): void {
     this.previousTokens = nextHint(this.previousTokens, result, verdict);
     if (!isUnusable(verdict) && !result.givesHint) this.earlierPhrases.add(segment, result);
+  }
+
+  /** Lets the phrases after this one profit from what `improve` gave. */
+  correct({ segment, result }: Written): void {
+    this.earlierPhrases.replace(segment, result.tokens);
+  }
+
+  private judge(segment: SpeechSegment, result: Transcription): Verdict {
+    const verdict = judge(result, segment.durationSeconds, result.doubtBelow);
+    return segment.weak && verdict !== 'confident' ? 'rejected' : verdict;
   }
 
   private settled(): LanguageGuess | undefined {

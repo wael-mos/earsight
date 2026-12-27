@@ -319,6 +319,28 @@ describe('EarlierPhrases', () => {
     expect(earlier.before(phrase(20, 9), 'es')!.tokens).toEqual([15]);
   });
 
+  test('leaves out the phrase itself and later ones', () => {
+    const earlier = filled([1, 4], [5, 4], [9, 4]);
+    expect(earlier.before(phrase(5, 4), 'es')!.tokens).toEqual([1]);
+    expect(earlier.before(phrase(1, 4), 'es')).toBeUndefined();
+  });
+
+  test('keeps the ones before a line that waits while 30 s after it are captioned', () => {
+    const earlier = filled([0, 8], [8, 8], [16, 4], [20, 8], [28, 8], [36, 8], [44, 6], [50, 8]);
+    expect(earlier.before(phrase(20, 4), 'es')!.tokens).toEqual([8, 16]);
+    expect(earlier.before(phrase(20, 0), 'es')!.tokens).toEqual([0, 8, 16]);
+    expect(earlier.before(phrase(58, 6), 'es')!.tokens).toEqual([44, 50]);
+  });
+
+  test('gives the better words of a phrase, but not once it is forgotten', () => {
+    const earlier = filled([1, 4], [5, 4]);
+    earlier.replace(phrase(1, 4), [7, 8]);
+    expect(earlier.before(phrase(9, 4), 'es')!.tokens).toEqual([7, 8, 5]);
+    earlier.clear();
+    earlier.replace(phrase(1, 4), [7, 8]);
+    expect(earlier.before(phrase(9, 4), 'es')).toBeUndefined();
+  });
+
   test('starts over in another language and after clear', () => {
     const earlier = filled([1, 4]);
     expect(earlier.before(phrase(5, 4), 'en')).toBeUndefined();

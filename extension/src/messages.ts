@@ -110,6 +110,8 @@ export type EngineEvent =
       startSeconds: number;
       endSeconds: number;
       event: Extract<EngineEvent, { type: 'caption' | 'skipped' }>;
+      /** Better words for a line that was sent before, with the same start and end. */
+      improved?: true;
     }
   /** Another player is read ahead instead, so what was sent of this one is not captioned. `playing` is as last told. */
   | { target: 'ui'; type: 'ahead-refused'; stream: string; playing: boolean }

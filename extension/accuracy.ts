@@ -1,5 +1,5 @@
 // Captions recordings with the built extension, faster than real time, and counts word errors against their text.
-// Usage: bun run accuracy [cohere|turbo|small] [fp16|q4f16|q4] [chrome|edge|helium]. Turbo comes in fp16 and q4f16, Small in fp16 and q4; Cohere ignores the format. Models are served from ../bench/models (see `bun run models` there).
+// Usage: bun run accuracy [cohere|turbo|small] [fp16|q4f16|q4] [chrome|edge|helium] [ahead]. Turbo comes in fp16 and q4f16, Small in fp16 and q4; Cohere ignores the format. With `ahead`, phrases are captioned as those read ahead are. Models are served from ../bench/models (see `bun run models` there).
 import { createReadStream } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -17,7 +17,9 @@ const CLIPS = [
   { name: 'sun-tzu', audio: 'sun-tzu.mp3', language: 'en' },
   { name: 'speech-fr', audio: 'speech-fr.wav', language: 'fr' },
 ];
-const [model = 'cohere', format = 'fp16', browserName = 'chrome'] = process.argv.slice(2);
+const [model = 'cohere', format = 'fp16', browserName = 'chrome', way] = process.argv.slice(2);
+if (way !== undefined && way !== 'ahead') throw new Error(`The fourth argument can only be "ahead", not "${way}".`);
+const ahead = way === 'ahead';
 
 function wordsOf(text: string): string[] {
   const words = text.toLowerCase().replaceAll('’', "'").match(/[\p{L}\p{N}]+(?:'\p{L}+)*/gu) ?? [];
@@ -105,7 +107,7 @@ try {
 
   const origin = `http://127.0.0.1:${PORT}`;
   const clips = CLIPS.map(({ audio, language }) => ({ url: `${origin}/clips/${audio}`, language }));
-  const args = [origin, model, clips].map((value) => JSON.stringify(value)).join(', ');
+  const args = [origin, model, clips, ahead].map((value) => JSON.stringify(value)).join(', ');
   let finished = false;
   const captioning = evaluate<Awaited<ReturnType<typeof captionClips>>>(
     `import('./accuracy-page.js').then(({ captionClips }) => captionClips(${args}))`,
@@ -121,7 +123,7 @@ try {
     }
   };
   const [results] = await Promise.all([captioning, watchMemory()]);
-  const details = join(EXTENSION, `captions-${model}-${format}.json`);
+  const details = join(EXTENSION, `captions-${model}-${format}${ahead ? '-ahead' : ''}.json`);
   await writeFile(details, JSON.stringify(results, null, 2));
 
   for (const [index, { name }] of CLIPS.entries()) {
@@ -130,7 +132,7 @@ try {
     const errors = wordErrors(reference, wordsOf(captions.map(({ text }) => text).join(' ')));
     const times = captions.map(({ ms }) => ms).sort((a, b) => a - b);
     const [median, slow] = [0.5, 0.95].map((share) => times[Math.floor(times.length * share)]!.toFixed(0));
-    console.log(`${model} ${format}, ${name}: ${errors.length} word errors in ${reference.length} words, ${captions.length} captions, median ${median} ms, 95% within ${slow} ms`);
+    console.log(`${model} ${format}${ahead ? ' ahead' : ''}, ${name}: ${errors.length} word errors in ${reference.length} words, ${captions.length} captions, median ${median} ms, 95% within ${slow} ms`);
     if (errors.length > 0) console.log(errors.join('  '));
   }
   console.log(`Peak memory: ${peak.ram} MiB RAM for the browser, ${peak.vram} MiB VRAM above the start`);
