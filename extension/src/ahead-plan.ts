@@ -9,6 +9,48 @@ const MAX_BYTES = 16 * 1024 * 1024;
 const follows = (next: SoundPiece, piece: SoundPiece) =>
   next.startSeconds > piece.startSeconds && Math.abs(next.startSeconds - piece.endSeconds) < TOLERANCE_SECONDS;
 
+/**
+ * With less sound in hand than this, captions read ahead come later than live ones: a phrase is captioned once all of
+ * it is here, and takes up to 8 s.
+ */
+const LIVE_BELOW_SECONDS = 5;
+/**
+ * Livestreams get their sound in parts of up to 10 s, and what is in hand grows by that much at once. With the limits
+ * closer together, a stream would go back and forth with every part.
+ */
+const AHEAD_FROM_SECONDS = 15;
+/** After a start or a skip, players need a moment to fill up. */
+const FILLING_SECONDS = 3;
+const END_TOLERANCE_SECONDS = 1;
+
+/** Watches how much sound of one video is in hand. Livestreams often have only a few seconds. */
+export class Lead {
+  private thin = false;
+  private startSeconds = 0;
+  private shortestDuration = Infinity;
+
+  /** The viewer started or skipped to here. */
+  startAt(seconds: number): void {
+    this.startSeconds = seconds;
+  }
+
+  /**
+   * Whether it is too little to read ahead. The sound in hand goes on until `coveredUntil`. `isWhole` when nothing
+   * follows it.
+   */
+  isThin(seconds: number, coveredUntil: number, duration: number, isWhole: boolean): boolean {
+    // Not known at first.
+    if (duration > 0) this.shortestDuration = Math.min(this.shortestDuration, duration);
+    // The duration of a livestream can grow with what was downloaded, and then says nothing about its end.
+    const hasGrown = duration > this.shortestDuration + END_TOLERANCE_SECONDS;
+    const isToEnd = isWhole || (!hasGrown && coveredUntil >= duration - END_TOLERANCE_SECONDS);
+    const lead = coveredUntil - seconds;
+    if (lead >= AHEAD_FROM_SECONDS) this.thin = false;
+    else if (lead < LIVE_BELOW_SECONDS && seconds >= this.startSeconds + FILLING_SECONDS && !isToEnd) this.thin = true;
+    return this.thin;
+  }
+}
+
 export interface PlannedPiece {
   piece: SoundPiece;
   /** Whether it follows the last planned piece. */
@@ -54,6 +96,11 @@ export class AheadPlan {
     return end;
   }
 
+  /** Where the last piece known so far ends. */
+  get endSeconds(): number {
+    return this.pieces.at(-1)?.endSeconds ?? 0;
+  }
+
   next(seconds: number): PlannedPiece | undefined {
     let piece = this.pieceAt(seconds);
     while (piece && this.planned.has(piece)) piece = this.after(piece);
@@ -71,7 +118,8 @@ export class AheadPlan {
   }
 
   captioned(untilSeconds: number): void {
-    this.captionedUntil = untilSeconds;
+    // A line of the place before a skip can still arrive, and says nothing about the sound planned since.
+    if (this.last && untilSeconds < this.last.endSeconds + TOLERANCE_SECONDS) this.captionedUntil = untilSeconds;
   }
 
   /** What was planned but not captioned yet is dropped by the engine, so it has to be planned again. */
@@ -83,7 +131,7 @@ export class AheadPlan {
     this.captionedUntil = -Infinity;
   }
 
-  /** Captions were stopped, so everything has to be captioned again. */
+  /** The captions are gone, so everything has to be captioned again. */
   reset(): void {
     this.planned.clear();
     this.last = undefined;

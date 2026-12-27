@@ -3,12 +3,15 @@ import type { SoundDelay } from './delay-line.ts';
 import { HeadStart } from './head-start.ts';
 import { epochNow, type BackgroundCommand, type EngineCommand, type EngineEvent, type FilePart, type FileReply, type Message } from './messages.ts';
 import { Overlay } from './overlay.ts';
+import { isCaptioned, isHeard, isPlaying, mainVideo, playerState, type PlayerState } from './player-state.ts';
 import { loadSettings, onSettingsChanged } from './settings.ts';
 import { adapterFor } from './site-adapters.ts';
 
 type Upcoming = Extract<EngineEvent, { type: 'upcoming' }>;
 
 const PROBLEM_VISIBLE_MS = 8_000;
+/** Reading ahead has begun by then, if it can. */
+const MUTED_HINT_AFTER_MS = 3_000;
 
 declare global {
   var captionsInjected: boolean | undefined;
@@ -18,7 +21,12 @@ let overlay: Promise<Overlay> | undefined;
 let problemShown = false;
 let problemTimer: ReturnType<typeof setTimeout> | undefined;
 
-const open = () => (overlay ??= loadSettings().then((settings) => new Overlay(settings, adapterFor(location.hostname))));
+const open = () =>
+  (overlay ??= loadSettings().then((settings) => {
+    const view = new Overlay(settings, adapterFor(location.hostname));
+    view.hold(isPaused());
+    return view;
+  }));
 
 async function close(): Promise<void> {
   const closing = overlay;
@@ -28,6 +36,69 @@ async function close(): Promise<void> {
 
 /** A frame shows only the captions read ahead for its own player. The page around it shows everything else. */
 const isFrame = window !== window.top;
+
+/** Its own players have this number. Those in the frames of a page have the number of their frame. */
+const OWN_PLAYERS = 0;
+const playerStates = new Map<number, PlayerState>();
+let lastCaptioned: HTMLMediaElement | undefined;
+let toldState: PlayerState | undefined;
+
+const isAnyPlayer = (state: PlayerState) => [...playerStates.values()].includes(state);
+const isPaused = () => isAnyPlayer('paused') && !isAnyPlayer('playing');
+
+function notePlayers(frameId: number, state: PlayerState): void {
+  playerStates.set(frameId, state);
+  void overlay?.then((view) => view.hold(isPaused()));
+}
+
+function tellPlayers(state: PlayerState): void {
+  if (!feeder?.running || state === toldState) return;
+  toldState = state;
+  notePlayers(OWN_PLAYERS, state);
+  if (!isFrame) return;
+  const command: BackgroundCommand = { target: 'background', type: 'players', state };
+  void chrome.runtime.sendMessage(command).catch(() => undefined);
+}
+
+/** Undefined while no player of this frame is heard. One in another frame may be, with a speed of its own. */
+let toldSpeed: number | undefined;
+
+function tellSpeed(player: HTMLMediaElement | undefined): void {
+  if (!feeder?.running) return;
+  const speed = player && (headStart.isFast(player) ? 1 : player.playbackRate);
+  if (speed === toldSpeed) return;
+  toldSpeed = speed;
+  if (speed !== undefined) tellEngine({ target: 'engine', type: 'speed', speed });
+}
+
+/** Captions wait while the viewer pauses what was captioned. */
+function followPlayers(): void {
+  const players = [...document.querySelectorAll<HTMLMediaElement>('video, audio')];
+  const readAhead = feeder?.player;
+  lastCaptioned = players.find((player) => isCaptioned(player, readAhead)) ?? lastCaptioned;
+  tellPlayers(playerState(players, lastCaptioned, readAhead));
+  tellSpeed(players.find(isHeard));
+}
+
+/** Since when the main video has played muted and without captions. */
+let mutedSince: number | undefined;
+let mutedHintShown = false;
+
+/** Without a reason, a muted video without captions looks broken. */
+function explainMuted(now: number): void {
+  if (isFrame || !feeder?.running) return;
+  const video = isAnyPlayer('playing') ? undefined : mainVideo();
+  if (!video || !isPlaying(video) || !video.muted) {
+    mutedSince = undefined;
+    return;
+  }
+  mutedSince ??= now;
+  if (now - mutedSince < MUTED_HINT_AFTER_MS) return;
+  void overlay?.then((view) => view.showTracks());
+  if (mutedHintShown) return;
+  mutedHintShown = true;
+  void showHint('This video is muted, so there is nothing to caption. Turn its sound on; very low is enough.');
+}
 
 let feeder: AheadFeeder | undefined;
 /** The file usually comes from another site, which only the extension may read. */
@@ -41,9 +112,12 @@ async function readRange(url: string, start: number, length: number): Promise<Fi
 /** Players whose present song has not led to a new language search yet. */
 const newSongs = new WeakSet<HTMLMediaElement>();
 
-/** Another video or an advert may be in another language. While it is muted, the one heard before still counts. */
+/**
+ * Another video or an advert may be in another language. While it is muted and not read ahead, the one heard before
+ * still counts.
+ */
 function searchLanguage(player: HTMLMediaElement): void {
-  if (!feeder?.running || player.muted || !newSongs.delete(player)) return;
+  if (!feeder?.running || (player.muted && player !== feeder.player) || !newSongs.delete(player)) return;
   void chrome.runtime.sendMessage({ target: 'background', type: 'redetect' } satisfies BackgroundCommand);
 }
 
@@ -53,8 +127,16 @@ function listen(): void {
     (upcoming, seconds) => void showAhead(upcoming, seconds),
     readRange,
     () => void showHint('Reload this page to get captions before the words are heard.'),
+    (player) => {
+      followPlayers();
+      searchLanguage(player);
+    },
   );
   feeder.start();
+  toldState = undefined;
+  toldSpeed = undefined;
+  mutedHintShown = false;
+  followPlayers();
   // In a frame that loads after Start, the song may have loaded before this script came.
   for (const player of document.querySelectorAll<HTMLMediaElement>('video, audio')) {
     if (player.readyState >= player.HAVE_METADATA) newSongs.add(player);
@@ -182,6 +264,7 @@ async function show(event: EngineEvent): Promise<void> {
   if (event.type === 'ahead-refused') return feeder?.onRefused(event);
   if (event.type === 'stopped') {
     feeder?.stop();
+    playerStates.clear();
     headStart.reset();
     if (problemShown) problemTimer = setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
     else await close();
@@ -217,6 +300,7 @@ if (!globalThis.captionsInjected) {
   globalThis.captionsInjected = true;
   chrome.runtime.onMessage.addListener((message: Message) => {
     if (message.target === 'overlay') void show(message.event);
+    else if (message.target === 'page') notePlayers(message.frameId, message.state);
   });
   // Media events do not bubble, so this listens on the way down.
   for (const type of ['loadedmetadata', 'volumechange'] as const) {
@@ -230,6 +314,24 @@ if (!globalThis.captionsInjected) {
       { capture: true },
     );
   }
+  for (const type of ['playing', 'timeupdate', 'pause', 'ended', 'emptied', 'volumechange'] as const) {
+    document.addEventListener(
+      type,
+      ({ target, timeStamp }) => {
+        // A player without its video is paused too, but not by the viewer.
+        if (type === 'emptied' && target === lastCaptioned) lastCaptioned = undefined;
+        followPlayers();
+        explainMuted(timeStamp);
+      },
+      { capture: true },
+    );
+  }
+  // The page around a frame outlives it, and would wait for a player that is gone.
+  window.addEventListener('pagehide', () => {
+    tellPlayers('gone');
+    // It can come back, after a page whose player had another speed.
+    toldSpeed = undefined;
+  });
   onSettingsChanged((settings) => void overlay?.then((view) => view.applySettings(settings)));
   onSettingsChanged(({ playProtectedLate }) => {
     playLate = playProtectedLate;

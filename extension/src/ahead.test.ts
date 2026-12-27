@@ -1,14 +1,15 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { choosePlayer } from './ahead-feeder.ts';
+import { AheadFeeder, choosePlayer } from './ahead-feeder.ts';
 import { AheadFile, partOf } from './ahead-file.ts';
-import { AheadListener, mayTakeOver } from './ahead-listener.ts';
-import { AheadPlan } from './ahead-plan.ts';
+import { AheadListener, isLastPhraseOf, mayTakeOver } from './ahead-listener.ts';
+import { AheadPlan, Lead } from './ahead-plan.ts';
 import { aheadScripts, siteToAsk } from './ahead-sites.ts';
 import type { Captioner, Written } from './captioner.ts';
-import type { EngineEvent, SpeechSegment, SpeechWorkerEvent } from './messages.ts';
+import type { AheadCommand, EngineEvent, SpeechSegment, SpeechWorkerEvent } from './messages.ts';
 import { Mp3FileSound, Mp3Sound } from './mp3-sound.ts';
 import { Mp4FileSound } from './mp4-file-sound.ts';
 import { Mp4Sound } from './mp4-sound.ts';
+import type { PlayerRank } from './player-state.ts';
 import type { Voices } from './voices.ts';
 import { WebmSound, type SoundPiece } from './webm-sound.ts';
 
@@ -229,42 +230,76 @@ describe('choosePlayer', () => {
     muted,
   });
   const isKnown = (stream: string) => stream.startsWith('known');
+  const isAskedFor = ({ currentSrc }: { currentSrc: string }) => currentSrc.endsWith('asked for');
 
   test('follows the player that plays, not the first one on the page', () => {
     const next = player('known 2', 'playing');
     for (const state of ['paused', 'ended'] as const) {
       const old = player('known 1', state);
-      expect(choosePlayer([old, next], isKnown, old)).toBe(next);
+      expect(choosePlayer([old, next], isKnown, isAskedFor, old)).toBe(next);
     }
-    expect(choosePlayer([player('known 1', 'playing', true), next], isKnown, undefined)).toBe(next);
+    expect(choosePlayer([player('known 1', 'playing', true), next], isKnown, isAskedFor, undefined)).toBe(next);
   });
 
   test('stays with the current player while two play', () => {
     const [first, second] = [player('known 1', 'playing'), player('known 2', 'playing')];
-    expect(choosePlayer([first, second], isKnown, second)).toBe(second);
-    expect(choosePlayer([first, second], isKnown, undefined)).toBe(first);
+    expect(choosePlayer([first, second], isKnown, isAskedFor, second)).toBe(second);
+    expect(choosePlayer([first, second], isKnown, isAskedFor, undefined)).toBe(first);
   });
 
   test('chooses none when only unknown sound is heard', () => {
     const old = player('known 1', 'paused');
-    expect(choosePlayer([old, player('other', 'playing')], isKnown, old)).toBeUndefined();
-    expect(choosePlayer([old, player('other', 'playing', true)], isKnown, old)).toBe(old);
+    expect(choosePlayer([old, player('other', 'playing')], isKnown, isAskedFor, old)).toBeUndefined();
+    expect(choosePlayer([old, player('other', 'playing', true)], isKnown, isAskedFor, old)).toBe(old);
   });
 
   test('when nothing plays, keeps the current player or else takes the first known one', () => {
     const [other, first, second] = [player('other', 'paused'), player('known 1', 'paused'), player('known 2', 'paused')];
-    expect(choosePlayer([other, first, second], isKnown, second)).toBe(second);
-    expect(choosePlayer([other, first], isKnown, second)).toBe(first);
-    expect(choosePlayer([other, first], isKnown, other)).toBe(first);
+    expect(choosePlayer([other, first, second], isKnown, isAskedFor, second)).toBe(second);
+    expect(choosePlayer([other, first], isKnown, isAskedFor, second)).toBe(first);
+    expect(choosePlayer([other, first], isKnown, isAskedFor, other)).toBe(first);
+  });
+
+  test('stays with a player that was heard before it was muted, and leaves previews alone', () => {
+    const muted = player('known, asked for', 'playing', true);
+    const preview = player('known', 'playing', true);
+    expect(choosePlayer([preview, muted], isKnown, isAskedFor, muted)).toBe(muted);
+    expect(choosePlayer([preview, muted], isKnown, isAskedFor, undefined)).toBe(muted);
+    expect(choosePlayer([preview], isKnown, isAskedFor, preview)).toBeUndefined();
+  });
+
+  test('what is heard goes before a muted player, also when it cannot be read ahead', () => {
+    const muted = player('known, asked for', 'playing', true);
+    const heard = player('known', 'playing');
+    expect(choosePlayer([muted, heard], isKnown, isAskedFor, muted)).toBe(heard);
+    expect(choosePlayer([muted, player('other', 'playing')], isKnown, isAskedFor, muted)).toBeUndefined();
+  });
+
+  test('a muted player that is paused waits for its turn only if it was asked for', () => {
+    const paused = player('known, asked for', 'paused', true);
+    expect(choosePlayer([player('known', 'paused', true), paused], isKnown, isAskedFor, undefined)).toBe(paused);
+    expect(choosePlayer([player('known', 'paused', true)], isKnown, isAskedFor, undefined)).toBeUndefined();
+    const playing = player('known 2, asked for', 'playing', true);
+    expect(choosePlayer([paused, playing], isKnown, isAskedFor, paused)).toBe(playing);
   });
 });
 
-test('a player takes over when it starts, or when the present one does not play', () => {
-  const start = (playing: boolean) => ({ playing, continues: false });
-  expect(mayTakeOver(start(false), { playing: true })).toBe(false);
-  expect(mayTakeOver(start(false), { playing: false })).toBe(true);
-  expect(mayTakeOver(start(true), { playing: true })).toBe(true);
-  expect(mayTakeOver({ playing: true, continues: true }, { playing: false })).toBe(false);
+test('the last words of a player that went silent are told from those of another one', () => {
+  const phrase = (startSeconds: number, endSeconds: number) => ({ startSeconds, durationSeconds: endSeconds - startSeconds });
+  expect(isLastPhraseOf(20, phrase(15, 20.6))).toBe(true);
+  expect(isLastPhraseOf(20, phrase(20.1, 20.9))).toBe(false);
+  // Another player that started at once, with the moment before its first word.
+  expect(isLastPhraseOf(20, phrase(19.8, 23))).toBe(false);
+});
+
+test('a player takes over from one that counts no more than itself, but never with sound that continues', () => {
+  const ranks: PlayerRank[] = [0, 1, 2];
+  for (const rank of ranks) {
+    for (const present of ranks) {
+      expect(mayTakeOver({ rank, continues: false }, { rank: present })).toBe(rank >= present);
+      expect(mayTakeOver({ rank, continues: true }, { rank: present })).toBe(false);
+    }
+  }
 });
 
 describe('AheadListener', () => {
@@ -336,10 +371,10 @@ describe('AheadListener', () => {
     expect(corrected).toEqual(['better 10', 'better 12']);
   });
 
-  test('improves nothing from before a skip', async () => {
+  test('improves and sends nothing from before a skip', async () => {
     const { listener, begin, finish, published, corrected, tell, speak } = listen();
     const skipTo = (startSeconds: number) =>
-      listener.hear({ stream: 'song', init: '', bytes: '', startSeconds, playing: true, continues: false });
+      listener.hear({ stream: 'song', init: '', bytes: '', startSeconds, rank: 2, continues: false });
     skipTo(10);
     speak(0, 2);
     await finish('first 10', 'first 12');
@@ -361,6 +396,7 @@ describe('AheadListener', () => {
     await finish('first 30', 'first 32');
     expect((await begin()).text).toBe('better 30');
     expect(corrected).toEqual([]);
+    expect(published.slice(4)).toEqual(['first 30', 'first 32']);
   });
 
   test('improves nothing from before a new language search', async () => {
@@ -393,6 +429,17 @@ describe('AheadListener', () => {
       await listener.close();
       expect(published).toEqual(['first 10', 'first 12']);
     }
+  });
+
+  test('stays paused when sound arrives that was sent before the pause', () => {
+    const { listener } = listen();
+    const sound = { stream: 'song', init: '', bytes: '', startSeconds: 10, rank: 1 as const };
+    listener.hear({ ...sound, continues: false });
+    listener.pause();
+    listener.hear({ ...sound, continues: true });
+    expect(listener.active).toBe(false);
+    listener.hear({ ...sound, continues: false });
+    expect(listener.active).toBe(true);
   });
 
   test('drops better words that are finished after a pause', async () => {
@@ -450,6 +497,22 @@ describe('AheadPlan', () => {
     expect(planned(plan, 2)).toEqual(['10', '+20']);
   });
 
+  test('a late line of the place before a skip does not count for the new place', () => {
+    const plan = planWith(140, 150, 160, 170, 290);
+    expect(planned(plan, 291)).toEqual(['290']);
+    expect(planned(plan, 150)).toEqual(['150', '+160', '+170']);
+    plan.captioned(300);
+    expect(planned(plan, 140)).toEqual(['140', '+150', '+160', '+170']);
+  });
+
+  test('a line that ends a moment after the last planned piece counts', () => {
+    const plan = planWith(0, 10, 100);
+    planned(plan, 0);
+    plan.captioned(20.05);
+    expect(planned(plan, 101)).toEqual(['100']);
+    expect(planned(plan, 2)).toEqual([]);
+  });
+
   test('gives the piece before a new start, for a clean first sound', () => {
     expect(planWith(0, 10).next(12)!.before!.startSeconds).toBe(0);
   });
@@ -479,6 +542,225 @@ describe('AheadPlan', () => {
     plan.viewerSeconds = 35;
     plan.add(piece(40, 50, 4 * 1024 * 1024));
     expect(kept()).toEqual([10, 20, 30, 40]);
+  });
+});
+
+describe('Lead', () => {
+  /** Plays on for this long, and returns when too little was in hand. */
+  const thinAt = (lead: Lead, from: number, seconds: number, coveredUntil: (at: number) => number, durationAt = (_: number) => Infinity, isWhole = false) =>
+    Array.from({ length: seconds * 4 + 1 }, (_, i) => from + i / 4).filter((at) => lead.isThin(at, coveredUntil(at), durationAt(at), isWhole));
+
+  test('four seconds in hand are too little, seven are enough', () => {
+    expect(thinAt(new Lead(), 0, 6, (at) => at + 4)[0]).toBe(3);
+    expect(thinAt(new Lead(), 0, 60, (at) => at + 7)).toEqual([]);
+  });
+
+  test('waits for a player that fills up after a start or a skip', () => {
+    const lead = new Lead();
+    const fills = (from: number) => (at: number) => (at < from + 2 ? at + 1 : at + 20);
+    expect(thinAt(lead, 0, 10, fills(0))).toEqual([]);
+    lead.startAt(100);
+    expect(thinAt(lead, 100, 10, fills(100))).toEqual([]);
+  });
+
+  test('once there was too little, it takes fifteen seconds in hand, also after a skip', () => {
+    const lead = new Lead();
+    expect(thinAt(lead, 0, 10, () => 12)[0]).toBe(7.25);
+    lead.startAt(50);
+    expect(lead.isThin(50, 64, Infinity, false)).toBe(true);
+    expect(lead.isThin(50, 65, Infinity, false)).toBe(false);
+  });
+
+  test('a livestream that gets its sound in long parts does not go back and forth', () => {
+    for (const part of [6, 10]) {
+      const thin = thinAt(new Lead(), 0, 60, (at) => Math.floor(at / part) * part + part + 4);
+      expect(thin.length).toBe((60 - thin[0]!) * 4 + 1);
+    }
+  });
+
+  test('the end of a song is not too little', () => {
+    expect(thinAt(new Lead(), 80, 10, () => 90, () => 90.5)).toEqual([]);
+    expect(thinAt(new Lead(), 80, 10, () => 90, () => Infinity, true)).toEqual([]);
+  });
+
+  test('the end of a livestream whose duration grows is not the end of a song', () => {
+    const downloaded = (at: number) => Math.floor(at / 2) * 2 + 4;
+    expect(thinAt(new Lead(), 0, 20, downloaded, downloaded)[0]).toBe(3);
+  });
+});
+
+describe('AheadFeeder', () => {
+  const names = ['window', 'document', 'navigator', 'innerWidth', 'innerHeight', 'HTMLMediaElement', 'VTTCue'] as const;
+  const before = Object.fromEntries(names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  afterAll(() => {
+    for (const name of names) {
+      if (before[name]) Object.defineProperty(globalThis, name, before[name]);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  });
+
+  /** A page with one video of 640 x 360, whose sound comes in pieces of one second. */
+  const open = (state: { muted?: boolean; loop?: boolean } = {}) => {
+    const cues = new Set<{ onenter: () => void }>();
+    const track = { cues, addCue: (cue: never) => cues.add(cue), removeCue: (cue: never) => cues.delete(cue) };
+    const video = {
+      ...{ paused: true, ended: false, muted: false, loop: false, seeking: false, playbackRate: 1, readyState: 4 },
+      ...{ currentSrc: 'song', currentTime: 0, duration: Infinity },
+      ...{ getBoundingClientRect: () => ({ left: 0, right: 640, top: 0, bottom: 360 }), addTextTrack: () => track },
+      ...state,
+    };
+    const page = Object.assign(new EventTarget(), { querySelectorAll: () => [video] });
+    const view: EventTarget & { top?: unknown } = new EventTarget();
+    view.top = view;
+    const userActivation = { isActive: false };
+    const globals = {
+      ...{ window: view, document: page, navigator: { userActivation }, innerWidth: 1280, innerHeight: 720 },
+      HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
+      VTTCue: class { constructor(readonly startTime: number, readonly endTime: number) {} },
+    };
+    for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+
+    const sent: AheadCommand[] = [];
+    const entered: unknown[] = [];
+    const readRange = () => Promise.reject(new Error('there are no files'));
+    const feeder = new AheadFeeder((command) => sent.push(command), () => {}, readRange, () => {}, (player) => entered.push(player));
+    let downloaded = 0;
+    const download = (until: number) => {
+      for (; downloaded < until; downloaded++) {
+        const piece = { init: new Uint8Array(), bytes: new Uint8Array(1), startSeconds: downloaded, endSeconds: downloaded + 1 };
+        view.dispatchEvent(Object.assign(new Event('message'), { source: view, data: { earsight: 'sound', stream: 'song', piece } }));
+      }
+    };
+    const happen = (type: string, change: Partial<typeof video> = {}) => {
+      Object.assign(video, change);
+      page.dispatchEvent(Object.defineProperty(new Event(type), 'target', { value: video }));
+    };
+    const play = () => happen('playing', { paused: false });
+    /** Plays on to here with this much in hand. */
+    const playTo = (seconds: number, inHand: number) => {
+      while (video.currentTime < seconds) {
+        download(video.currentTime + 0.25 + inHand);
+        happen('timeupdate', { currentTime: video.currentTime + 0.25 });
+      }
+    };
+    const line = (startSeconds: number) => {
+      const caption = { text: 'words', uncertain: false, language: 'en', parts: [], startSeconds, durationSeconds: 2, latencyMs: 0 };
+      const event = { target: 'ui', type: 'caption', caption } as const;
+      feeder.onUpcoming({ target: 'ui', type: 'upcoming', stream: 'song', startSeconds, endSeconds: startSeconds + 2, event });
+    };
+    /** What was sent since the last time, pieces by their start. */
+    const news = () =>
+      sent.splice(0).map((command) => {
+        if (command.type === 'ahead-sound') return `${command.continues ? '+' : ''}${command.startSeconds}`;
+        return command.type === 'ahead-player' ? `rank ${command.rank}` : command.type;
+      });
+    return { feeder, video, cues, entered, userActivation, download, happen, play, playTo, line, news };
+  };
+
+  test('goes live once when too little is in hand, forgets its lines, and reads ahead again from fifteen seconds on', () => {
+    const { feeder, cues, download, play, playTo, line, news } = open();
+    feeder.start();
+    download(4);
+    play();
+    playTo(2.75, 3.5);
+    line(1);
+    line(3);
+    expect(cues.size).toBe(2);
+    expect(news()).not.toContain('ahead-pause');
+    playTo(8, 3.5);
+    expect(news()).toEqual(['ahead-pause']);
+    expect(cues.size).toBe(0);
+    line(8);
+    expect(cues.size).toBe(0);
+    download(22);
+    expect(news()).toEqual([]);
+    download(23);
+    expect(news()).toEqual(['8', ...Array.from({ length: 14 }, (_, i) => `+${9 + i}`)]);
+    line(9);
+    expect(cues.size).toBe(1);
+  });
+
+  test('goes on with a player that is muted, also with little in hand, until it is heard again', () => {
+    const { feeder, cues, download, happen, play, playTo, line, news } = open();
+    feeder.start();
+    download(6);
+    play();
+    line(4);
+    playTo(1, 5);
+    news();
+    happen('volumechange', { muted: true });
+    expect(news()).toEqual(['rank 1']);
+    playTo(6, 3);
+    expect(news()).toEqual(['+6', '+7', '+8']);
+    expect(cues.size).toBe(1);
+    happen('volumechange', { muted: false });
+    expect(news()).toEqual(['rank 2', 'ahead-pause']);
+  });
+
+  test('reads a muted video only if it was there at the start or the viewer started it', () => {
+    const readsAhead = (state: Parameters<typeof open>[0], isThere: boolean, clicks: boolean) => {
+      const { feeder, video, entered, userActivation, download, play } = open(state);
+      const { getBoundingClientRect } = video;
+      if (!isThere) video.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0 });
+      feeder.start();
+      Object.assign(video, { getBoundingClientRect });
+      userActivation.isActive = clicks;
+      download(20);
+      play();
+      expect(entered).toEqual(feeder.player ? [video] : []);
+      return feeder.player === (video as unknown);
+    };
+    expect(readsAhead({ muted: true }, true, false)).toBe(true);
+    expect(readsAhead({ muted: true }, false, true)).toBe(true);
+    expect(readsAhead({ muted: true }, false, false)).toBe(false);
+    expect(readsAhead({ muted: true, loop: true }, true, true)).toBe(false);
+    expect(readsAhead({}, false, false)).toBe(true);
+  });
+
+  test('a muted player that was refused is quiet until it is heard', () => {
+    const { feeder, cues, download, happen, play, playTo, line, news } = open({ muted: true });
+    feeder.start();
+    download(20);
+    play();
+    line(4);
+    news();
+    feeder.onRefused({ target: 'ui', type: 'ahead-refused', stream: 'song', rank: 1 });
+    playTo(2, 20);
+    expect(news()).toEqual([]);
+    expect(cues.size).toBe(0);
+    expect(feeder.player).toBeUndefined();
+    happen('volumechange', { muted: false });
+    expect(news().slice(0, 3)).toEqual(['rank 2', '2', '+3']);
+  });
+
+  test('a paused player that was refused forgets its lines, and is captioned again once it plays', () => {
+    const { feeder, cues, download, happen, play, line, news } = open();
+    feeder.start();
+    download(3);
+    play();
+    line(1);
+    line(2);
+    happen('timeupdate', { paused: true });
+    expect(news()).toContain('rank 0');
+    feeder.onRefused({ target: 'ui', type: 'ahead-refused', stream: 'song', rank: 0 });
+    expect(news()).toEqual([]);
+    expect(cues.size).toBe(0);
+    play();
+    expect(news()).toEqual(['rank 2', '0', '+1', '+2']);
+  });
+
+  test('a player that started while it was refused goes on', () => {
+    const { feeder, download, play, news } = open();
+    feeder.start();
+    download(3);
+    play();
+    news();
+    feeder.onRefused({ target: 'ui', type: 'ahead-refused', stream: 'song', rank: 0 });
+    expect(news()).toEqual(['0', '+1', '+2']);
+    feeder.onRefused({ target: 'ui', type: 'ahead-refused', stream: 'song', rank: 2 });
+    expect(news()).toEqual([]);
+    play();
+    expect(news()).toEqual(['0', '+1', '+2']);
   });
 });
 

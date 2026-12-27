@@ -9,8 +9,10 @@ import {
   type FilePart,
   type FileReply,
   type Message,
+  type PlayersMessage,
   type Reply,
 } from './messages.ts';
+import type { PlayerState } from './player-state.ts';
 import { loadSettings } from './settings.ts';
 
 let tasks: Promise<unknown> = Promise.resolve();
@@ -72,6 +74,15 @@ async function joinFrame({ tab, frameId }: chrome.runtime.MessageSender): Promis
   await chrome.tabs.sendMessage(tab.id, { target: 'overlay', event: { target: 'ui', type: 'listening' } }, { frameId });
 }
 
+/** Captions of a player in a frame are often shown by the page around it, which cannot see that player. */
+async function tellPage({ tab, frameId }: chrome.runtime.MessageSender, playerState: PlayerState): Promise<void> {
+  const { tabId } = await loadState();
+  if (tab?.id === undefined || frameId === undefined || tabId !== tab.id) return;
+  const message: PlayersMessage = { target: 'page', frameId, state: playerState };
+  // The frame may have told this because the whole page is closing.
+  await chrome.tabs.sendMessage(tab.id, message, { frameId: 0 }).catch(() => undefined);
+}
+
 async function start(tabId: number): Promise<void> {
   try {
     await showOverlay(tabId);
@@ -126,6 +137,10 @@ chrome.runtime.onMessage.addListener((message: Message, sender, reply: (reply: R
   if (message.target !== 'background') return false;
   if (message.type === 'frame') {
     void inOrder(() => joinFrame(sender)).catch((error: unknown) => console.error('Captions could not join a frame', error));
+    return false;
+  }
+  if (message.type === 'players') {
+    void inOrder(() => tellPage(sender, message.state));
     return false;
   }
   if (message.type === 'read-file') {

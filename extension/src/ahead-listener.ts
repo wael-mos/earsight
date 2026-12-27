@@ -10,6 +10,7 @@ import type {
   SpeechWorkerEvent,
   VoiceTurn,
 } from './messages.ts';
+import type { PlayerRank } from './player-state.ts';
 import { startSpeechWorker } from './start-speech-worker.ts';
 import type { Voices } from './voices.ts';
 
@@ -35,18 +36,28 @@ interface Line {
 }
 
 /**
- * Whether the engine moves on to this sound of another player. One that only loads waits while the present one plays,
- * and of two that play, the last one that started wins. Sound that continues has lost its start, which was refused or
- * replaced.
+ * Whether the engine moves on to this sound of another player. One that is heard goes before a muted one, and a muted
+ * one before one that only loads. Of two alike, the last one that started wins. Sound that continues has lost its
+ * start, which was refused or replaced.
  */
-export const mayTakeOver = (sound: Pick<AheadSound, 'playing' | 'continues'>, present: { playing: boolean }) =>
-  !sound.continues && (sound.playing || !present.playing);
+export const mayTakeOver = (sound: Pick<AheadSound, 'rank' | 'continues'>, present: { rank: PlayerRank }) =>
+  !sound.continues && sound.rank >= present.rank;
+
+/** What was heard of a player reaches the end of a phrase this much later, with the silence that ended the phrase. */
+const LAST_WORDS_SECONDS = 1;
+
+/**
+ * Whether a phrase that was heard holds the last words of a player that went silent at this moment. One that goes on for
+ * longer is of another player, even if it seems to begin earlier, because phrases start with a moment of what came before.
+ */
+export const isLastPhraseOf = (silentSeconds: number, { startSeconds, durationSeconds }: Pick<SpeechSegment, 'startSeconds' | 'durationSeconds'>) =>
+  startSeconds <= silentSeconds && startSeconds + durationSeconds < silentSeconds + LAST_WORDS_SECONDS;
 
 /** Captions one video from sound that the page has downloaded but not played yet. Times are positions in the video. */
 export class AheadListener {
   active = false;
-  /** Whether the player of this video plays, as its page last told. */
-  playing = false;
+  /** What the player of this video does, as its page last told. */
+  rank: PlayerRank = 0;
   private readonly worker = startSpeechWorker((event) => this.onWorkerEvent(event));
   /** Old stretches the worker has not finished with. What it finds in them is ignored. */
   private abandoned = 0;
@@ -73,8 +84,8 @@ export class AheadListener {
   ) {}
 
   hear(sound: AheadSound): void {
-    this.playing = sound.playing;
-    if (this.unreadable) return;
+    // Sound that continues after a pause was sent before its page knew that another player is captioned.
+    if (this.unreadable || (sound.continues && !this.active)) return;
     if (!sound.continues || !this.listening) {
       this.abandon();
       this.startSeconds = sound.startSeconds;
@@ -179,7 +190,9 @@ export class AheadListener {
     const written = await this.captioner.write(heard);
     const heardTurns = await turns;
     const parts = await this.captioner.split(written, heardTurns);
-    if (stretch === this.stretch) this.captioner.remember(written, written.verdict);
+    // After a skip the page asks for this place again once the viewer is back, unless it thinks it has the line.
+    if (stretch !== this.stretch) return;
+    this.captioner.remember(written, written.verdict);
     this.publishLine(written, parts);
     // Unless the lines were dropped meanwhile.
     if (lines === this.lines) this.keep({ heard, written, turns: heardTurns, parts });

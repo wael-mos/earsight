@@ -1,5 +1,6 @@
 import type { SoundDelay } from './delay-line.ts';
 import type { ModelName } from './models.ts';
+import type { PlayerRank, PlayerState } from './player-state.ts';
 
 export interface EngineSettings {
   model: ModelName;
@@ -15,6 +16,8 @@ export type EngineCommand =
    * is heard. `at` is when the player changed, in epoch milliseconds.
    */
   | { target: 'engine'; type: 'sound-delay'; state: SoundDelay; fast: boolean; at: number }
+  /** How fast the player runs that is heard. Not sent for the fast start of protected music, which is heard at normal speed. */
+  | { target: 'engine'; type: 'speed'; speed: number }
   | { target: 'engine'; type: 'redetect' }
   | { target: 'engine'; type: 'stop' };
 
@@ -25,8 +28,7 @@ export interface AheadSound {
   init: string;
   bytes: string;
   startSeconds: number;
-  /** Whether its player plays, and does not only load. */
-  playing: boolean;
+  rank: PlayerRank;
   /** Whether it follows the piece sent before it. */
   continues: boolean;
   /** The piece before this one in the video, if it is known and was not just sent. */
@@ -38,9 +40,9 @@ export type AheadCommand =
   | ({ target: 'engine'; type: 'ahead-sound' } & AheadSound)
   /** Nothing follows the last piece. */
   | { target: 'engine'; type: 'ahead-end'; stream: string }
-  /** The player started or stopped after its sound was sent. */
-  | { target: 'engine'; type: 'ahead-playing'; stream: string; playing: boolean }
-  /** The sound being played could not be read ahead, or its player is gone. */
+  /** The player started, stopped, or was muted or unmuted after its sound was sent. */
+  | { target: 'engine'; type: 'ahead-player'; stream: string; rank: PlayerRank }
+  /** The sound being played could not be read ahead in time, or its player is gone. */
   | { target: 'engine'; type: 'ahead-pause'; stream: string };
 
 /** A part of a plain sound file, with its bytes in Base64. */
@@ -62,6 +64,8 @@ export type BackgroundCommand =
   | { target: 'background'; type: 'stop' }
   /** From a frame that has just loaded, which may hold a player. */
   | { target: 'background'; type: 'frame' }
+  /** From a frame, whose players the captions in the page around it follow. */
+  | { target: 'background'; type: 'players'; state: PlayerState }
   /** Asks for a part of a plain sound file that the page plays. Answered with a `FileReply`. */
   | { target: 'background'; type: 'read-file'; url: string; start: number; length: number };
 
@@ -113,8 +117,8 @@ export type EngineEvent =
       /** Better words for a line that was sent before, with the same start and end. */
       improved?: true;
     }
-  /** Another player is read ahead instead, so what was sent of this one is not captioned. `playing` is as last told. */
-  | { target: 'ui'; type: 'ahead-refused'; stream: string; playing: boolean }
+  /** Another player is captioned instead, so what was sent of this one is not. `rank` is as last told. */
+  | { target: 'ui'; type: 'ahead-refused'; stream: string; rank: PlayerRank }
   | { target: 'ui'; type: 'language'; language: string }
   | { target: 'ui'; type: 'skipped'; seconds: number }
   | { target: 'ui'; type: 'stopped' }
@@ -125,7 +129,14 @@ export interface OverlayMessage {
   event: EngineEvent;
 }
 
-export type Message = EngineCommand | BackgroundCommand | EngineEvent | OverlayMessage;
+/** Tells the page what the players in one of its frames do. */
+export interface PlayersMessage {
+  target: 'page';
+  frameId: number;
+  state: PlayerState;
+}
+
+export type Message = EngineCommand | BackgroundCommand | EngineEvent | OverlayMessage | PlayersMessage;
 
 export type Reply = { ok: true } | { ok: false; message: string };
 

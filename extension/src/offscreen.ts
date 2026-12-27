@@ -1,4 +1,4 @@
-import { AheadListener, mayTakeOver } from './ahead-listener.ts';
+import { AheadListener, isLastPhraseOf, mayTakeOver } from './ahead-listener.ts';
 import type { LoadedModels } from './caption-models.ts';
 import { isUnusable, losesWords, mayShowLive, wordsAfter } from './caption-quality.ts';
 import { Captioner } from './captioner.ts';
@@ -119,8 +119,7 @@ class Session {
             if (!signal.aborted) this.fail(error);
           }),
     ({ segment }) => {
-      this.previewText = '';
-      this.previewSpeaker = undefined;
+      this.forgetPreview();
       this.show({ target: 'ui', type: 'skipped', seconds: segment.durationSeconds }, segment.startSeconds);
     },
   );
@@ -129,6 +128,8 @@ class Session {
   private readonly captioner: Captioner;
   /** While it is active, the sound of the tab is not captioned. */
   private ahead: AheadListener | undefined;
+  /** Since when the player read ahead is not heard, in seconds of captured sound. */
+  private silentSeconds = 0;
   private readonly workerStopped = Promise.withResolvers<void>();
   private listening = false;
   private previewText = '';
@@ -164,6 +165,10 @@ class Session {
     this.capture.delay(state, fast, at);
   }
 
+  followSpeed(speed: number): void {
+    this.captioner.speed = speed;
+  }
+
   /** The capture ID expires within seconds, so the tab is captured before any model is downloaded. */
   static async open(streamId: string, settings: EngineSettings, tabId: number): Promise<Session> {
     const session = new Session(await TabCapture.open(streamId, () => enqueue(stop)), settings, tabId);
@@ -188,8 +193,13 @@ class Session {
   }
 
   onWorkerEvent(event: SpeechWorkerEvent): void {
+    if (event.type === 'speech' || event.type === 'preview') this.preferHeard(event.segment);
     const ignored = event.type === 'speech' || event.type === 'preview' || event.type === 'skipped';
-    if (ignored && this.ahead?.active) return;
+    if (ignored && this.ahead?.active) {
+      // The phrase is over, so its live words must not stand in for a later one.
+      if (event.type === 'speech') this.forgetPreview();
+      return;
+    }
     switch (event.type) {
       case 'speech':
         this.nextFinished.abort();
@@ -220,6 +230,23 @@ class Session {
     }
   }
 
+  /** While the player read ahead is muted or paused, what is heard comes from another one, and that one is captioned. */
+  private preferHeard(heard: SpeechSegment): void {
+    const { ahead } = this;
+    if (!ahead?.active || ahead.rank === 2 || heard.weak || isLastPhraseOf(this.silentSeconds, heard)) return;
+    this.refuse(ahead);
+    ahead.pause();
+  }
+
+  private refuse({ stream, rank }: Pick<AheadSound, 'stream' | 'rank'>): void {
+    publish({ target: 'ui', type: 'ahead-refused', stream, rank });
+  }
+
+  private forgetPreview(): void {
+    this.previewText = '';
+    this.previewSpeaker = undefined;
+  }
+
   redetect(): void {
     this.captioner.redetect();
     this.ahead?.redetect();
@@ -230,12 +257,13 @@ class Session {
     if (!this.listening) return;
     if (command.type === 'ahead-sound' && this.ahead?.stream !== command.stream) await this.takeOver(command);
     if (this.ahead?.stream !== command.stream) return;
+    if (command.type === 'ahead-sound' || command.type === 'ahead-player') {
+      if (command.rank < 2 && this.ahead.rank === 2) this.silentSeconds = this.capture.seconds;
+      this.ahead.rank = command.rank;
+    }
     switch (command.type) {
       case 'ahead-sound':
         return this.ahead.hear(command);
-      case 'ahead-playing':
-        this.ahead.playing = command.playing;
-        return;
       case 'ahead-pause':
         return this.ahead.pause();
       case 'ahead-end':
@@ -245,15 +273,13 @@ class Session {
 
   /** Moves on to the player this sound belongs to, if it may. The page of the other one is told. */
   private async takeOver(sound: AheadSound): Promise<void> {
-    const refuse = ({ stream, playing }: Pick<AheadSound, 'stream' | 'playing'>) =>
-      publish({ target: 'ui', type: 'ahead-refused', stream, playing });
     if (this.ahead) {
       if (!mayTakeOver(sound, this.ahead)) {
         // Its page is told once, not for every piece.
-        if (!sound.continues) refuse(sound);
+        if (!sound.continues) this.refuse(sound);
         return;
       }
-      refuse(this.ahead);
+      this.refuse(this.ahead);
       await this.ahead.close();
     }
     this.ahead = new AheadListener(sound.stream, this.newCaptioner(), voices, publish, {
@@ -280,7 +306,7 @@ class Session {
   }
 
   private async caption({ segment: heard, turns, nextWaits }: Phrase): Promise<void> {
-    if (this.ahead?.active) return;
+    if (this.ahead?.active) return this.forgetPreview();
     const written = await this.captioner.write(heard);
     const { segment, result, verdict } = written;
     const { durationSeconds, startSeconds, detectedAt, capped } = segment;
@@ -292,8 +318,7 @@ class Session {
     const liveRest = capped ? wordsAfter(text, this.previewText) : '';
     const uncertain = keepLive || verdict === 'uncertain';
     const heardTurns = (await turns) ?? [];
-    this.previewText = '';
-    this.previewSpeaker = undefined;
+    this.forgetPreview();
     // The live words have no times, so there is no telling where a change falls in them.
     const parts = keepLive
       ? splitCaption([], heardTurns, durationSeconds)
@@ -369,6 +394,7 @@ async function run(command: EngineCommand): Promise<void> {
     return session?.redetect();
   }
   if (command.type === 'sound-delay') return session?.delaySound(command.state, command.fast, command.at);
+  if (command.type === 'speed') return session?.followSpeed(command.speed);
   if (command.type !== 'start' && command.type !== 'stop') return session?.hearAhead(command);
   await stop();
   if (command.type === 'start') session = await Session.open(command.streamId, command.settings, command.tabId);

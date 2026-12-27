@@ -1,8 +1,9 @@
 import { AheadFile } from './ahead-file.ts';
-import { AheadPlan } from './ahead-plan.ts';
+import { AheadPlan, Lead } from './ahead-plan.ts';
 import type { ReaderMessage } from './ahead-reader.ts';
 import { EARLY_SECONDS } from './delayed-captions.ts';
 import type { AheadCommand, EngineEvent, FilePart } from './messages.ts';
+import { isHeard, isPlaying, mainVideo, rankOf, type PlayerRank } from './player-state.ts';
 
 type Upcoming = Extract<EngineEvent, { type: 'upcoming' }>;
 type Refused = Extract<EngineEvent, { type: 'ahead-refused' }>;
@@ -19,25 +20,32 @@ interface Stream {
   file: AheadFile | undefined;
   ended: boolean;
   cues: VTTCue[];
-  /** The engine listens to another player until this one starts again. */
-  refused: boolean;
+  lead: Lead;
+  /** Too little of it is in hand, so it is captioned live. */
+  live: boolean;
+  /** The engine listens to another player until this one starts again or gets above this rank. */
+  refusedRank: PlayerRank | undefined;
 }
 
-const isPlaying = ({ paused, ended }: Pick<Player, 'paused' | 'ended'>) => !paused && !ended;
-
 /**
- * The player to read ahead: the one that is heard, or before anything plays, one that may play next. None when only
- * sound that cannot be read ahead is heard.
+ * The player to read ahead: the one that is heard, or else a muted one that plays, or else one that may play next. None
+ * when only sound that cannot be read ahead is heard. Muted ones count only if the viewer asked for them, as pages also
+ * play previews and moving covers.
  */
 export function choosePlayer<P extends Player>(
   players: P[],
   isKnown: (stream: string) => boolean,
+  isAskedFor: (player: P) => boolean,
   current: P | undefined,
 ): P | undefined {
-  const audible = players.filter(({ muted }) => !muted);
-  const playing = audible.filter(isPlaying);
-  const known = (playing.length > 0 ? playing : audible).filter(({ currentSrc }) => isKnown(currentSrc));
-  return known.find((player) => player === current) ?? known[0];
+  const choose = (from: P[]) => {
+    const known = from.filter(({ currentSrc }) => isKnown(currentSrc));
+    return known.find((player) => player === current) ?? known[0];
+  };
+  const heard = players.filter(isHeard);
+  if (heard.length > 0) return choose(heard);
+  const wanted = players.filter((player) => isAskedFor(player) || (!player.muted && !isPlaying(player)));
+  return choose(wanted.filter(isPlaying)) ?? choose(wanted);
 }
 
 const isReaderMessage = (data: unknown): data is ReaderMessage =>
@@ -50,13 +58,15 @@ export class AheadFeeder {
   /** Addresses of plain files that can be read, also when their stream was dropped. */
   private readonly files = new Set<string>();
   private readonly tracks = new WeakMap<HTMLMediaElement, TextTrack>();
+  /** Players the viewer wants captioned, also while they are muted. */
+  private readonly askedFor = new WeakSet<HTMLMediaElement>();
   /** Whether captions are on in this page. */
   running = false;
   private current: { name: string; stream: Stream; video: HTMLMediaElement } | undefined;
   /** The stream whose sound the engine was given and goes on with. */
   private fed: string | undefined;
-  /** Whether the engine was last told that the current player plays. */
-  private toldPlaying = false;
+  /** What the engine was last told about the current player. */
+  private toldRank: PlayerRank = 0;
   private endSent = false;
 
   constructor(
@@ -66,14 +76,17 @@ export class AheadFeeder {
     private readonly readRange: (url: string, start: number, length: number) => Promise<FilePart>,
     /** The player's present sound began before it could be read. */
     private readonly onMissed: () => void,
+    /** Another player is read ahead from now on, or another song of the same one. */
+    private readonly onEnter: (player: HTMLMediaElement) => void,
   ) {
     window.addEventListener('message', ({ source, data }: MessageEvent<unknown>) => {
       if (source === window && isReaderMessage(data)) this.onSound(data);
     });
     // Media events do not bubble, so this listens on the way down.
-    for (const type of ['timeupdate', 'seeking', 'loadedmetadata'] as const) {
+    for (const type of ['timeupdate', 'loadedmetadata', 'volumechange'] as const) {
       document.addEventListener(type, () => this.feed(), { capture: true });
     }
+    document.addEventListener('seeking', ({ target }) => this.onSeeking(target as HTMLMediaElement), { capture: true });
     document.addEventListener('playing', ({ target }) => this.onPlaying(target as HTMLMediaElement), { capture: true });
     // The engine outlives the page, and would wait for a player that is gone.
     window.addEventListener('pagehide', () => this.leave());
@@ -82,8 +95,15 @@ export class AheadFeeder {
   start(): void {
     if (this.running) return;
     this.running = true;
+    const video = window === window.top ? mainVideo() : undefined;
+    if (video) this.askedFor.add(video);
     this.listen();
     this.feed();
+  }
+
+  /** The player that is read ahead. */
+  get player(): HTMLMediaElement | undefined {
+    return this.current?.stream.refusedRank === undefined ? this.current?.video : undefined;
   }
 
   private listen(): void {
@@ -93,18 +113,20 @@ export class AheadFeeder {
   stop(): void {
     this.running = false;
     this.fed = undefined;
-    this.toldPlaying = false;
+    this.toldRank = 0;
     this.leave();
     for (const stream of this.streams.values()) {
       stream.plan.reset();
       stream.cues = [];
-      stream.refused = false;
+      stream.live = false;
+      stream.refusedRank = undefined;
     }
   }
 
   onUpcoming({ stream: name, startSeconds, endSeconds, event, improved }: Upcoming): void {
     const stream = this.streams.get(name);
-    if (!this.running || !stream) return;
+    // While it is captioned live, a line can still be on its way.
+    if (!this.running || !stream || stream.live) return;
     const cueStart = Math.max(0, startSeconds - EARLY_SECONDS);
     const showUntilEnd = () => {
       const { video } = this.current ?? {};
@@ -132,20 +154,29 @@ export class AheadFeeder {
     if (late >= 0 && late < LATE_SECONDS) showUntilEnd();
   }
 
-  /** The engine listens to a player in another frame instead. `playing` is what it knew about this one. */
-  onRefused({ stream: name, playing }: Refused): void {
+  /** The engine listens to another player instead. `rank` is what it knew about this one, which may be more by now. */
+  onRefused({ stream: name, rank }: Refused): void {
     if (!this.current || this.current.stream !== this.streams.get(name)) return;
-    const { stream, video } = this.current;
-    stream.plan.interrupt();
     this.fed = undefined;
-    // It may have started while this was on its way. Then it is the last one that started, and wins.
-    stream.refused = playing || !isPlaying(video);
+    // They would come between those of the other player, or beside live captions of this one.
+    this.dropLines();
+    this.current.stream.refusedRank = rank;
     this.feed();
   }
 
-  private onPlaying({ currentSrc }: HTMLMediaElement): void {
-    const stream = this.streams.get(currentSrc);
-    if (stream) stream.refused = false;
+  private onSeeking({ currentSrc, currentTime }: HTMLMediaElement): void {
+    this.streams.get(currentSrc)?.lead.startAt(currentTime);
+    this.feed();
+  }
+
+  private onPlaying(player: HTMLMediaElement): void {
+    const stream = this.streams.get(player.currentSrc);
+    if (stream) {
+      stream.refusedRank = undefined;
+      stream.lead.startAt(player.currentTime);
+    }
+    // The viewer has just clicked or pressed a key.
+    if (navigator.userActivation.isActive && player === mainVideo()) this.askedFor.add(player);
     this.feed();
   }
 
@@ -171,7 +202,7 @@ export class AheadFeeder {
       const plan = new AheadPlan();
       const readRange = (start: number, length: number) => this.readRange(name, start, length);
       const file = this.files.has(name) ? new AheadFile(plan, readRange) : undefined;
-      stream = { plan, file, ended: false, cues: [], refused: false };
+      stream = { plan, file, ended: false, cues: [], lead: new Lead(), live: false, refusedRank: undefined };
     }
     this.streams.delete(name);
     this.streams.set(name, stream);
@@ -185,24 +216,38 @@ export class AheadFeeder {
     if (!this.running) return;
     // Music sites play their sound in an audio element.
     const players = [...document.querySelectorAll<HTMLMediaElement>('video, audio')];
-    const video = choosePlayer(players, (stream) => this.streams.has(stream) || this.files.has(stream), this.current?.video);
+    for (const player of players.filter(isHeard)) this.askedFor.add(player);
+    const isKnown = (stream: string) => this.streams.has(stream) || this.files.has(stream);
+    const video = choosePlayer(players, isKnown, (player) => this.askedFor.has(player), this.current?.video);
     if (!video) return this.leave();
     const name = video.currentSrc;
     const stream = this.use(name);
     if (this.current?.stream !== stream || this.current.video !== video) this.enter(name, stream, video);
-    if (stream.refused) return;
-    const playing = isPlaying(video);
-    if (playing !== this.toldPlaying) this.tellPlaying(playing);
+    const rank = rankOf(video);
+    if (stream.refusedRank !== undefined && rank <= stream.refusedRank) return;
+    stream.refusedRank = undefined;
+    if (rank !== this.toldRank) this.tellRank(rank);
     const { plan, file } = stream;
     const { currentTime } = video;
     plan.viewerSeconds = currentTime;
     if (file) this.readOn(name, file);
     if (!plan.has(currentTime)) {
       // After a skip the sound may still be on its way.
-      const isHeard = !video.paused && !video.seeking && video.readyState > HTMLMediaElement.HAVE_CURRENT_DATA;
-      if (isHeard) this.pause();
+      const goesOn = !video.paused && !video.seeking && video.readyState > HTMLMediaElement.HAVE_CURRENT_DATA;
+      if (goesOn) this.pause();
       return;
     }
+    const isAllHere = stream.ended || file?.isComplete === true;
+    const coveredUntil = plan.coveredUntil(currentTime);
+    const isThin = stream.lead.isThin(currentTime, coveredUntil, video.duration, isAllHere && coveredUntil >= plan.endSeconds);
+    // Live captions would hear nothing of a muted player.
+    const live = isThin && !video.muted;
+    if (live && !stream.live) {
+      this.pause();
+      this.dropLines();
+    }
+    stream.live = live;
+    if (live) return;
     let sent = false;
     for (let next = plan.next(currentTime); next; next = plan.next(currentTime)) {
       const { piece, continues, before } = next;
@@ -215,13 +260,13 @@ export class AheadFeeder {
         init: piece.init.toBase64(),
         bytes: piece.bytes.toBase64(),
         startSeconds: piece.startSeconds,
-        playing,
+        rank,
         continues,
         ...(!continues && before && { before: { bytes: before.bytes.toBase64(), startSeconds: before.startSeconds } }),
       });
     }
     // The end can become known after the last piece was sent, or before.
-    if ((stream.ended || file?.isComplete) && plan.isAtEnd && (sent || !this.endSent)) {
+    if (isAllHere && plan.isAtEnd && (sent || !this.endSent)) {
       this.endSent = true;
       this.send({ target: 'engine', type: 'ahead-end', stream: name });
     }
@@ -242,9 +287,9 @@ export class AheadFeeder {
     );
   }
 
-  private tellPlaying(playing: boolean): void {
-    this.toldPlaying = playing;
-    this.send({ target: 'engine', type: 'ahead-playing', stream: this.current!.name, playing });
+  private tellRank(rank: PlayerRank): void {
+    this.toldRank = rank;
+    this.send({ target: 'engine', type: 'ahead-player', stream: this.current!.name, rank });
   }
 
   private pause(): void {
@@ -254,18 +299,29 @@ export class AheadFeeder {
     this.fed = undefined;
   }
 
+  /** Other captions take over, so its lines must not come as well. */
+  private dropLines(): void {
+    const { stream, video } = this.current!;
+    const track = this.trackOf(video);
+    for (const cue of stream.cues) track.removeCue(cue);
+    stream.cues = [];
+    stream.plan.reset();
+  }
+
   private enter(name: string, stream: Stream, video: HTMLMediaElement): void {
     this.leave();
     this.current = { name, stream, video };
     this.endSent = false;
+    stream.lead.startAt(video.currentTime);
     const track = this.trackOf(video);
     for (const cue of stream.cues) track.addCue(cue);
+    this.onEnter(video);
   }
 
   private leave(): void {
     if (!this.current) return;
     this.pause();
-    if (this.toldPlaying) this.tellPlaying(false);
+    if (this.toldRank > 0) this.tellRank(0);
     const { video } = this.current;
     const track = this.trackOf(video);
     for (const cue of [...(track.cues ?? [])]) track.removeCue(cue);

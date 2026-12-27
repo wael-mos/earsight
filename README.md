@@ -40,7 +40,7 @@ To update, replace the files in the same `earsight` folder, press the reload arr
 - The popup sets the spoken language (or finds it), the caption model, text size, colours and the number of lines.
 - **Mark who is talking** starts a new speaker's words with a dash and a colour. It can still take one person for two.
 
-Muting the player also silences what Earsight hears. Lower your speakers instead.
+You can mute a video that Earsight reads ahead, and its captions go on. Elsewhere, muting the player also silences what Earsight hears, so turn its sound down very low instead, or lower your speakers.
 
 ### When the captions appear
 
@@ -67,12 +67,16 @@ Wrong words in the whole recording, measured on an RTX 5080:
 | An 8-minute English audiobook clip | 1 in 1,194 |
 | 81 speech clips in 9 languages, clean, noisy and with music | 5.7% |
 | 144 further speech clips | 7.5% |
-| 24 songs from Jam-ALT, language found automatically | 19.8% |
-| 17 fast rap, pop and mixed-language songs | 24 to 27% |
+| 64 clips of an English talk show, with applause and laughter | 4% |
+| 120 short pieces of broadcasts in Spanish, Turkish and French | 12 to 18% |
+| 40 more in Arabic | 38% |
+| 5 meetings recorded with one microphone in the room, where people talk over each other | 25% |
+| 24 songs from Jam-ALT, language found automatically | 17.8% read ahead, 19.9% live |
+| 21 fast rap, pop and mixed-language songs | 25.0% read ahead, 26.2% live |
 
-The speech clips and the Jam-ALT songs were measured in a test build on 2026-12-23. The last row is from the day before, with a slightly older build.
+The speech clips were measured in a test build on 2026-12-23, everything from the talk show on down on 2026-12-26 and 27. The pieces of broadcasts begin and end in the middle of sentences, so their numbers are too high.
 
-So clear speech is close to exact, and in songs about one word in five is still wrong or missing. Heavily processed vocals, such as the vocal chops in Fred again.. songs, are mostly missed.
+So clear speech is close to exact. When people talk over each other, much of what the second one says is missing. In songs about one word in five is still wrong or missing. Heavily processed vocals, such as the vocal chops in Fred again.. songs, are mostly missed.
 
 ## How it works
 
