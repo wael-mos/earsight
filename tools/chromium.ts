@@ -54,8 +54,8 @@ function openPipe(write: Writable, read: Readable, events: EventEmitter): Send {
 
 /**
  * Starts a browser on a new throwaway profile, or on one kept from an earlier launch. It has no window, so it never
- * takes focus from someone using the computer, and it is muted unless a test needs the tab's sound: muting it also
- * silences what tab capture hears. Then mute the browser's audio session in the operating system, so that nobody hears it.
+ * takes focus from someone using the computer, and nobody can hear it: it is muted, or without an audio output if a test
+ * needs the tab's sound, because muting also silences what tab capture hears.
  */
 export async function launchChromium(
   browser: string,
@@ -75,7 +75,7 @@ export async function launchChromium(
       '--no-first-run',
       '--no-default-browser-check',
       '--headless=new',
-      ...(sound ? [] : ['--mute-audio']),
+      sound ? '--disable-audio-output' : '--mute-audio',
       ...flags(profile),
       '--no-startup-window',
     ],
