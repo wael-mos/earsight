@@ -302,6 +302,9 @@ test('a player takes over from one that counts no more than itself, but never wi
   }
 });
 
+/** What the captioner makes of a line. Confident English by Cohere, unless told otherwise. */
+type Outcome = Partial<Pick<Written, 'verdict' | 'languageFound'> & Pick<Written['result'], 'language' | 'model'>>;
+
 describe('AheadListener', () => {
   const { Worker, OfflineAudioContext } = globalThis;
   afterAll(() => void Object.assign(globalThis, { Worker, OfflineAudioContext }));
@@ -317,47 +320,64 @@ describe('AheadListener', () => {
     const newDecoder = function () { return { decodeAudioData: async () => sound }; };
     Object.assign(globalThis, { Worker: newWorker, OfflineAudioContext: newDecoder });
 
-    let begun = Promise.withResolvers<{ text: string; finish: () => void; fail: (error: Error) => void }>();
+    let begun = Promise.withResolvers<{ text: string; finish: (outcome?: Outcome) => void; fail: (error: Error) => void }>();
     const version = async (text: string, segment: SpeechSegment, signal?: AbortSignal) => {
-      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const { promise, resolve, reject } = Promise.withResolvers<Outcome>();
       if (stopsAtOnce) signal?.addEventListener('abort', () => reject(signal.reason));
-      begun.resolve({ text, finish: resolve, fail: reject });
-      await promise;
-      return { segment, result: { text }, verdict: 'confident' };
+      begun.resolve({ text, finish: (outcome = {}) => resolve(outcome), fail: reject });
+      const { language = 'en', model = 'cohere', verdict = 'confident', languageFound = false } = await promise;
+      return { segment, result: { text, language, model }, verdict, languageFound };
     };
     const corrected: string[] = [];
     const captioner = {
       ...{ learnLanguage: async () => {}, split: async () => [], remember() {}, interrupt() {}, redetect() {} },
       correct: ({ result }: Written) => void corrected.push(result.text),
       write: (heard: SpeechSegment) => version(`first ${heard.startSeconds}`, heard),
-      improve: ({ segment }: Written, _: unknown, signal: AbortSignal) => version(`better ${segment.startSeconds}`, segment, signal),
+      again: (heard: SpeechSegment, signal: AbortSignal) => version(`again ${heard.startSeconds}`, heard, signal),
+      improve: async (written: Written, _: unknown, signal: AbortSignal) => {
+        const { segment, result } = written;
+        const { text } = (await version(`better ${segment.startSeconds}`, segment, signal)).result;
+        return { ...written, result: { ...result, text } };
+      },
     } as unknown as Captioner;
     const begin = async () => {
       const version = await begun.promise;
       begun = Promise.withResolvers();
       return version;
     };
+    const finishAs = async (expected: string, outcome: Outcome) => {
+      const { text, finish } = await begin();
+      expect(text).toBe(expected);
+      finish(outcome);
+    };
     const finish = async (...texts: string[]) => {
-      for (const expected of texts) {
-        const { text, finish } = await begin();
-        expect(text).toBe(expected);
-        finish();
-      }
+      for (const text of texts) await finishAs(text, {});
     };
 
     const published: string[] = [];
-    const publish = (event: EngineEvent) =>
-      void (event.type === 'upcoming' && event.event.type === 'caption' && published.push(event.event.caption.text));
+    /** Those of the published ones that replace a line. */
+    const replacing: string[] = [];
+    const publish = (event: EngineEvent) => {
+      if (event.type !== 'upcoming') return;
+      const text = event.event.type === 'caption' ? event.event.caption.text : `skipped ${event.startSeconds}`;
+      published.push(text);
+      if (event.improved) replacing.push(text);
+    };
     const voices = { identify: async () => [] } as unknown as Voices;
-    const hooks = { withModels: (task: () => Promise<void>) => task(), failed: (error: unknown) => void published.push(String(error)) };
+    let work = Promise.resolve();
+    /** Waits for what the models do now, and for what comes of it. */
+    const worked = () => work;
+    const hooks = { withModels: (task: () => Promise<void>) => (work = task()), failed: (error: unknown) => void published.push(String(error)) };
     const listener = new AheadListener('song', captioner, voices, publish, hooks);
     const tell = (data: SpeechWorkerEvent) => worker.onmessage({ data });
     const speak = (...starts: number[]) => {
       const phrase = { samples: new Float32Array(), durationSeconds: 2, capped: false, detectedAt: 0 };
       for (const startSeconds of starts) tell({ type: 'speech', segment: { ...phrase, startSeconds } });
     };
-    return { listener, begin, finish, published, corrected, tell, speak };
+    return { listener, begin, finish, finishAs, worked, published, replacing, corrected, tell, speak };
   };
+  const HINDI: Outcome = { language: 'hi', model: 'turbo' };
+  const HINDI_FOUND: Outcome = { ...HINDI, languageFound: true };
 
   test('writes every first version before it improves a line, also one that comes meanwhile', async () => {
     const { begin, finish, published, corrected, speak } = listen();
@@ -452,6 +472,80 @@ describe('AheadListener', () => {
     await listener.close();
     expect(published).toEqual(['first 10', 'first 12']);
     expect(corrected).toEqual([]);
+  });
+
+  test('writes the lines before again once the language is found, and never improves them in the wrong one', async () => {
+    const { begin, finish, finishAs, published, replacing, corrected, speak } = listen();
+    speak(10, 12, 14, 16, 18, 20);
+    await finish('first 10');
+    // While the language is a guess, Whisper also writes English.
+    await finishAs('first 12', { model: 'turbo' });
+    await finish('first 14');
+    await finishAs('first 16', HINDI_FOUND);
+    for (const text of ['first 18', 'first 20', 'again 10', 'again 12', 'again 14']) await finishAs(text, HINDI);
+    // It still says that the language was found, which must not count twice.
+    await finish('better 16');
+    expect((await begin()).text).toBe('better 18');
+    expect(published.slice(0, 6)).toEqual([10, 12, 14, 16, 18, 20].map((start) => `first ${start}`));
+    expect(replacing).toEqual(['again 10', 'again 12', 'again 14', 'better 16']);
+    expect(corrected).toEqual(['better 16']);
+  });
+
+  test('writes a new phrase before it goes on with the lines to write again', async () => {
+    const { begin, finish, finishAs, published, speak } = listen();
+    speak(10, 12, 14);
+    await finish('first 10', 'first 12');
+    await finishAs('first 14', HINDI_FOUND);
+    for (const start of [16, 18]) {
+      expect((await begin()).text).toBe('again 10');
+      speak(start);
+      await finishAs(`first ${start}`, HINDI);
+    }
+    for (const text of ['again 10', 'again 12']) await finishAs(text, HINDI);
+    expect((await begin()).text).toBe('better 14');
+    expect(published).toEqual(['first 10', 'first 12', 'first 14', 'first 16', 'first 18', 'again 10', 'again 12']);
+  });
+
+  test('writes nothing again when the speech really goes on in another language', async () => {
+    const { begin, finish, finishAs, speak } = listen();
+    speak(10, 12, 14);
+    await finish('first 10', 'first 12');
+    await finishAs('first 14', HINDI);
+    await finish('better 10');
+    expect((await begin()).text).toBe('better 12');
+  });
+
+  test('writes nothing again after a pause, a new language search or the end', async () => {
+    for (const stop of ['pause', 'redetect', 'close'] as const) {
+      for (const stopsAtOnce of [true, false]) {
+        const { listener, begin, finish, finishAs, worked, published, speak } = listen({ stopsAtOnce });
+        speak(10, 12, 14);
+        await finish('first 10', 'first 12');
+        await finishAs('first 14', HINDI_FOUND);
+        const old = await begin();
+        expect(old.text).toBe('again 10');
+        const stopped = listener[stop]();
+        old.finish(HINDI);
+        await stopped;
+        // Not `close`, which would hide that the others drop nothing.
+        await worked();
+        expect(published).toEqual(['first 10', 'first 12', 'first 14']);
+      }
+    }
+  });
+
+  test('takes wrong words back when the line gives none in the right language, but only if they were sent', async () => {
+    const { begin, finish, finishAs, published, replacing, speak } = listen();
+    speak(10, 12, 14, 16, 18, 20, 22);
+    await finish('first 10', 'first 12');
+    for (const text of ['first 14', 'first 16', 'first 18']) await finishAs(text, { verdict: 'rejected' });
+    await finishAs('first 20', HINDI_FOUND);
+    await finishAs('first 22', HINDI);
+    const verdicts = { 10: 'rejected', 12: 'garbled', 14: 'rejected', 16: 'garbled', 18: 'confident' } as const;
+    for (const [start, verdict] of Object.entries(verdicts)) await finishAs(`again ${start}`, { ...HINDI, verdict });
+    expect((await begin()).text).toBe('better 20');
+    expect(published).toEqual(['first 10', 'first 12', 'first 20', 'first 22', 'skipped 10', 'skipped 12', 'again 18']);
+    expect(replacing).toEqual(['skipped 10', 'skipped 12', 'again 18']);
   });
 });
 
@@ -601,7 +695,7 @@ describe('AheadFeeder', () => {
 
   /** A page with one video of 640 x 360, whose sound comes in pieces of one second. */
   const open = (state: { muted?: boolean; loop?: boolean } = {}) => {
-    const cues = new Set<{ onenter: () => void }>();
+    const cues = new Set<{ startTime: number; onenter: () => void }>();
     const track = { cues, addCue: (cue: never) => cues.add(cue), removeCue: (cue: never) => cues.delete(cue) };
     const video = {
       ...{ paused: true, ended: false, muted: false, loop: false, seeking: false, playbackRate: 1, readyState: 4 },
@@ -623,7 +717,9 @@ describe('AheadFeeder', () => {
     const sent: AheadCommand[] = [];
     const entered: unknown[] = [];
     const readRange = () => Promise.reject(new Error('there are no files'));
-    const feeder = new AheadFeeder((command) => sent.push(command), () => {}, readRange, () => {}, (player) => entered.push(player));
+    const shown: string[] = [];
+    const show = (event: EngineEvent) => void (event.type === 'caption' && shown.push(event.caption.text));
+    const feeder = new AheadFeeder((command) => sent.push(command), show, readRange, () => {}, (player) => entered.push(player));
     let downloaded = 0;
     const download = (until: number) => {
       for (; downloaded < until; downloaded++) {
@@ -643,10 +739,11 @@ describe('AheadFeeder', () => {
         happen('timeupdate', { currentTime: video.currentTime + 0.25 });
       }
     };
-    const line = (startSeconds: number) => {
-      const caption = { text: 'words', uncertain: false, language: 'en', parts: [], startSeconds, durationSeconds: 2, latencyMs: 0 };
+    const line = (startSeconds: number, improved?: true, durationSeconds = 2) => {
+      const caption = { text: `${improved ? 'better ' : ''}${startSeconds}`, uncertain: false, language: 'en', parts: [], startSeconds, durationSeconds, latencyMs: 0 };
       const event = { target: 'ui', type: 'caption', caption } as const;
-      feeder.onUpcoming({ target: 'ui', type: 'upcoming', stream: 'song', startSeconds, endSeconds: startSeconds + 2, event });
+      const endSeconds = startSeconds + durationSeconds;
+      feeder.onUpcoming({ target: 'ui', type: 'upcoming', stream: 'song', startSeconds, endSeconds, event, ...(improved && { improved }) });
     };
     /** What was sent since the last time, pieces by their start. */
     const news = () =>
@@ -654,7 +751,7 @@ describe('AheadFeeder', () => {
         if (command.type === 'ahead-sound') return `${command.continues ? '+' : ''}${command.startSeconds}`;
         return command.type === 'ahead-player' ? `rank ${command.rank}` : command.type;
       });
-    return { feeder, video, cues, entered, userActivation, download, happen, play, playTo, line, news };
+    return { feeder, video, cues, shown, entered, userActivation, download, happen, play, playTo, line, news };
   };
 
   test('goes live once when too little is in hand, forgets its lines, and reads ahead again from fifteen seconds on', () => {
@@ -761,6 +858,56 @@ describe('AheadFeeder', () => {
     expect(news()).toEqual([]);
     play();
     expect(news()).toEqual(['0', '+1', '+2']);
+  });
+
+  test('a line replaces its old cue, but not that of the line after it, however short it is', () => {
+    const { feeder, cues, download, line } = open();
+    const starts = () => [...cues].map(({ startTime }) => startTime);
+    feeder.start();
+    download(20);
+    line(20);
+    line(19.25, true, 0.75);
+    expect(starts()).toEqual([19.5, 18.75]);
+    line(20.25);
+    expect(starts()).toEqual([18.75, 19.75]);
+    // Its cue cannot begin before the video does.
+    line(0, undefined, 0.375);
+    line(0.125, undefined, 0.25);
+    expect(starts()).toEqual([18.75, 19.75, 0]);
+  });
+
+  test('shows better words for a line that had none, unless it has begun', () => {
+    const { feeder, video, cues, shown, download, happen, play, playTo, line, news } = open();
+    const starts = () => [...cues].map(({ startTime }) => startTime);
+    feeder.start();
+    download(20);
+    play();
+    line(8);
+    line(4, true);
+    expect(starts()).toEqual([7.5, 3.5]);
+    for (const cue of cues) cue.onenter();
+    expect(shown).toEqual(['8', 'better 4']);
+
+    // The sound after the last line is planned again after a skip, not that after the better one.
+    news();
+    happen('seeking', { currentTime: 100 });
+    happen('seeking', { currentTime: 0 });
+    expect(news().slice(0, 3)).toEqual(['ahead-pause', '10', '+11']);
+
+    playTo(14, 10);
+    for (const start of [10, 13, 14.5]) line(start, true);
+    expect(starts()).toEqual([7.5, 3.5]);
+    expect(shown).toHaveLength(2);
+    line(15, true);
+    expect(starts()).toEqual([7.5, 3.5, 14.5]);
+
+    // While another video plays there, the line waits for this one.
+    happen('timeupdate', { currentSrc: 'other' });
+    line(12, true);
+    expect(starts()).toEqual([]);
+    happen('timeupdate', { currentSrc: 'song' });
+    expect(video.currentTime).toBe(14);
+    expect(starts()).toEqual([7.5, 3.5, 14.5, 11.5]);
   });
 });
 

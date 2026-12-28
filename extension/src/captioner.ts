@@ -20,6 +20,8 @@ export interface Written {
   result: Captioned;
   verdict: Verdict;
   retried: boolean;
+  /** The language was settled since the last phrase, so the lines before may be in another one. */
+  languageFound: boolean;
 }
 
 /** Writes the phrases of one sound in order, with what the earlier ones taught about its language and words. */
@@ -28,6 +30,7 @@ export class Captioner {
   speed = 1;
   private readonly lock: LanguageLock;
   private learned = new WeakSet<SpeechSegment>();
+  private languageFound = false;
   private checkedAt = -Infinity;
   private readonly cleaned = new WeakMap<SpeechSegment, Promise<SpeechSegment>>();
   private previousTokens: number[] = [];
@@ -45,6 +48,7 @@ export class Captioner {
   redetect(): void {
     this.lock.redetect();
     this.learned = new WeakSet();
+    this.languageFound = false;
     this.interrupt();
   }
 
@@ -59,8 +63,10 @@ export class Captioner {
     if (this.lock.current || this.learned.has(heard)) return;
     this.learned.add(heard);
     // As captured. With the music taken out, a few more sung phrases got the wrong language.
-    this.lock.observe(await detectWith(this.loaded, heard.samples));
-    if (this.lock.current) this.onLanguage(this.lock.current);
+    this.lock.observe(await detectWith(this.loaded, heard.samples), heard.durationSeconds >= MIN_CHECK_SECONDS);
+    if (!this.lock.current) return;
+    this.languageFound = true;
+    this.onLanguage(this.lock.current);
   }
 
   /**
@@ -101,7 +107,9 @@ export class Captioner {
       this.previousTokens = [];
       result = await this.transcribe(segment, guess);
     }
-    return { segment, result, verdict: this.judge(segment, result), retried };
+    const { languageFound } = this;
+    this.languageFound = false;
+    return { segment, result, verdict: this.judge(segment, result), retried, languageFound };
   }
 
   /**
@@ -132,6 +140,24 @@ export class Captioner {
     // Repeated words may be invented after earlier phrases, and there is no second try here.
     if (isUnusable(newVerdict) || isLooping(improved.tokens)) return undefined;
     return { ...written, result: improved, verdict: newVerdict };
+  }
+
+  /**
+   * Writes a phrase again in the language that was found since. It is written alone, because what is known of other
+   * phrases belongs to a later place, and nothing is learned from it.
+   */
+  async again(heard: SpeechSegment, signal: AbortSignal): Promise<Written> {
+    const segment = await this.clean(heard);
+    // The viewer can ask to detect the language again meanwhile, and then none is settled.
+    signal.throwIfAborted();
+    const result = await transcribeWith(this.loaded, this.settings.model, this.settled()!, {
+      samples: segment.samples,
+      durationSeconds: segment.durationSeconds,
+      previousTokens: [],
+      speed: this.speed,
+      signal,
+    });
+    return { segment, result, verdict: this.judge(segment, result), retried: false, languageFound: false };
   }
 
   /** What `transcribe` needs for a phrase that is still being spoken, from which nothing is learned. */

@@ -278,7 +278,7 @@ describe('voice changes', () => {
     const captioner = new Captioner({ cohere }, { clean: async (heard) => heard }, { model: 'cohere', language: 'en' });
     const segment = { samples: new Float32Array(4 * SAMPLE_RATE), startSeconds: 0, durationSeconds: 4, detectedAt: 0, capped: false };
     const result = { ...spoken({ text, segments: undefined }), model: 'cohere' as const, earlier: undefined };
-    const written = { segment, result, verdict: 'confident' as const, retried: false };
+    const written = { segment, result, verdict: 'confident' as const, retried: false, languageFound: false };
     return captioner.split(written, turnsAt(0, 1.4, 2.5), enough, true);
   };
 
@@ -345,7 +345,7 @@ test('wordsAfter finds the words after a cut in languages without spaces', () =>
 });
 
 describe('LanguageLock', () => {
-  const heard = (language: string, probability: number) => new Map([[language, probability], ['other', 1 - probability]]);
+  const heard = (language: string, probability: number) => new Map([[language, probability], ['de', 1 - probability]]);
 
   test('sure phrases outweigh more unsure ones and lock the language', () => {
     const lock = new LanguageLock(undefined);

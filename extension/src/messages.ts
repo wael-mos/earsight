@@ -114,7 +114,7 @@ export type EngineEvent =
       startSeconds: number;
       endSeconds: number;
       event: Extract<EngineEvent, { type: 'caption' | 'skipped' }>;
-      /** Better words for a line that was sent before, with the same start and end. */
+      /** Replaces the line with the same start and end, or adds it if its first version was not sent. Only if it has not begun. */
       improved?: true;
     }
   /** Another player is captioned instead, so what was sent of this one is not. `rank` is as last told. */

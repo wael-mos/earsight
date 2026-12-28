@@ -1,6 +1,7 @@
 import { isUnusable } from './caption-quality.ts';
 import type { Captioner, Written } from './captioner.ts';
 import { AHEAD_SECONDS } from './earlier-phrases.ts';
+import { writerOf } from './language-lock.ts';
 import type {
   AheadSound,
   CaptionPart,
@@ -71,7 +72,11 @@ export class AheadListener {
   private captioning: Promise<void> | undefined;
   /** In the order of the video, from the first one to improve. The ones after a line are the sound that follows it. */
   private lines: Line[] = [];
-  /** Stops the improving that runs now, if any. */
+  /** The first versions of all lines that may still be ahead of the viewer, also of those that were not sent. */
+  private recent: Line[] = [];
+  /** Lines written in a wrong language before the right one was found, in the order of the video. */
+  private outdated: Line[] = [];
+  /** Stops the improving or writing again that runs now, if any. */
   private improving = new AbortController();
   private unreadable = false;
 
@@ -155,6 +160,8 @@ export class AheadListener {
   /** They keep their first version. */
   private dropLines(): void {
     this.lines = [];
+    this.recent = [];
+    this.outdated = [];
     this.improving.abort();
   }
 
@@ -173,8 +180,12 @@ export class AheadListener {
   }
 
   private async captionAll(): Promise<void> {
-    while (this.waiting.length > 0 || this.lines.length > 1) {
-      await this.hooks.withModels(() => (this.waiting.length > 0 ? this.captionNext() : this.improveNext()));
+    while (this.waiting.length > 0 || this.outdated.length > 0 || this.lines.length > 1) {
+      await this.hooks.withModels(() => {
+        if (this.waiting.length > 0) return this.captionNext();
+        const [outdated] = this.outdated;
+        return outdated ? this.rewrite(outdated) : this.improveNext();
+      });
     }
   }
 
@@ -195,14 +206,39 @@ export class AheadListener {
     this.captioner.remember(written, written.verdict);
     this.publishLine(written, parts);
     // Unless the lines were dropped meanwhile.
-    if (lines === this.lines) this.keep({ heard, written, turns: heardTurns, parts });
+    if (lines !== this.lines) return;
+    const line = { heard, written, turns: heardTurns, parts };
+    this.keep(line);
+    if (!written.languageFound) return;
+    // Not by `result.model`, because Whisper also writes English while the language is a guess.
+    const writer = writerOf(written.result.language);
+    this.outdated = this.recent.filter((before) => writerOf(before.written.result.language) !== writer);
+    this.lines = this.lines.filter((kept) => !this.outdated.includes(kept));
   }
 
-  /** Also drops the lines for which better words would come too late, so the list stays short on a slow card. */
+  /** Also drops the lines for which better words would come too late, so the lists stay short on a slow card. */
   private keep(line: Line): void {
     const newest = this.waiting.at(-1)?.segment ?? line.heard;
     const isInTime = ({ heard }: Line) => heard.startSeconds >= newest.startSeconds - AHEAD_SECONDS;
     this.lines = [...this.lines, line].filter(isInTime);
+    this.recent = [...this.recent, line].filter(isInTime);
+  }
+
+  /** Writes the first outdated line in the language that was found. If interrupted, it stays the first. */
+  private rewrite({ heard, written, turns }: Line): Promise<void> {
+    return this.untilInterrupted(async (signal) => {
+      try {
+        const again = await this.captioner.again(heard, signal);
+        const parts = await this.captioner.split(again, turns, signal);
+        signal.throwIfAborted();
+        if (!isUnusable(again.verdict)) this.publishLine(again, parts, true);
+        // The wrong words must not stay. Where nothing was sent, nothing has to go.
+        else if (written.verdict !== 'rejected') this.publishLine({ ...again, verdict: 'garbled' }, parts, true);
+      } finally {
+        // Also after an error, or it would be tried forever.
+        if (!signal.aborted) this.outdated.shift();
+      }
+    });
   }
 
   /** Gives the first line better words, with the sound of the ones after it. If interrupted, it stays the first. */
@@ -210,10 +246,8 @@ export class AheadListener {
     const [line, ...later] = this.lines;
     // A skip may have dropped them while this waited for the models.
     if (!line) return;
-    this.improving = new AbortController();
-    const { signal } = this.improving;
     const { written, turns, parts } = line;
-    try {
+    await this.untilInterrupted(async (signal) => {
       const better = await this.captioner.improve(written, later.map(({ heard }) => heard), signal);
       const isSameText = !better || better.result.text === written.result.text;
       const betterParts = isSameText ? parts : await this.captioner.split(better, turns, signal);
@@ -222,6 +256,15 @@ export class AheadListener {
       if (!better) return;
       this.captioner.correct(better);
       this.publishLine(better, betterParts, true);
+    });
+  }
+
+  /** Runs work that a new phrase or a skip interrupts. */
+  private async untilInterrupted(work: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    this.improving = new AbortController();
+    const { signal } = this.improving;
+    try {
+      await work(signal);
     } catch (error) {
       if (error !== signal.reason) throw error;
     }

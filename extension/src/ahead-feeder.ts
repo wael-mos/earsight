@@ -132,18 +132,23 @@ export class AheadFeeder {
       const { video } = this.current ?? {};
       this.show(event, video ? (endSeconds - video.currentTime) / video.playbackRate : 0);
     };
+    const video = this.current?.stream === stream ? this.current.video : undefined;
     if (improved) {
       // Only for when the line begins, because words on screen must not change and a line that is over must not come back.
       const known = stream.cues.find(({ startTime, endTime }) => startTime === cueStart && endTime === endSeconds);
       if (known) known.onenter = showUntilEnd;
-      return;
+      // Without a cue, its first version was unusable.
+      if (known || (video && video.currentTime >= cueStart)) return;
+    } else {
+      // Better words can be of an older line, and would set the plan back.
+      stream.plan.captioned(endSeconds);
     }
-    stream.plan.captioned(endSeconds);
     const isSameLine = (cue: VTTCue) => {
-      const shared = Math.min(cue.endTime, endSeconds) - Math.max(cue.startTime, startSeconds);
-      return shared > Math.min(cue.endTime - cue.startTime, endSeconds - startSeconds) / 2;
+      // The cue of a line in the first moment of the video starts with the video, so there its line is not known better.
+      const lineStart = cue.startTime === 0 ? 0 : cue.startTime + EARLY_SECONDS;
+      const shared = Math.min(cue.endTime, endSeconds) - Math.max(lineStart, startSeconds);
+      return shared > Math.min(cue.endTime - lineStart, endSeconds - startSeconds) / 2;
     };
-    const video = this.current?.stream === stream ? this.current.video : undefined;
     const track = video && this.trackOf(video);
     for (const old of stream.cues.filter(isSameLine)) track?.removeCue(old);
     const cue = new VTTCue(cueStart, endSeconds, '');

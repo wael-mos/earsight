@@ -45,6 +45,8 @@ const caption = async (heard: Heard[], settings: EngineSettings = { model: 'cohe
   const readings = new Map<Float32Array, Heard>();
   const checked: number[] = [];
   const languages: string[] = [];
+  /** When the phrases start with which the language was found. */
+  const found: number[] = [];
   const written: { by: string; language: string; hints: number }[] = [];
   const model = (by: string, givesHint: boolean) => ({
     transcribe: async ({ language, previousTokens, earlier }: TranscribeRequest): Promise<Transcription> => {
@@ -77,8 +79,9 @@ const caption = async (heard: Heard[], settings: EngineSettings = { model: 'cohe
     readings.set(segment.samples, phrase);
     const result = await captioner.write(segment);
     captioner.remember(result, result.verdict);
+    if (result.languageFound) found.push(startSeconds);
   }
-  return { checked, languages, written };
+  return { checked, languages, found, written };
 };
 
 describe('a language that another model writes', () => {
@@ -126,5 +129,47 @@ describe('a language that another model writes', () => {
     expect([check('ru', 0.8), check('ru', 0.8), check('ru', 0.8)]).toEqual([false, false, true]);
     expect(lock.current).toBe('ru');
     expect(lock.doubted).toBe(false);
+  });
+});
+
+describe('a language that Whisper hears again and again without being sure', () => {
+  const SONG = Array.from({ length: 16 }, (_, i): Heard => {
+    const reading: Record<string, number> = i < 2 ? { en: 0.97 } : i % 2 === 0 ? { hi: 0.55, ur: 0.2, en: 0.15 } : { en: 0.6, hi: 0.35 };
+    return [i * 5, 4, reading];
+  });
+  const observe = (lock: LanguageLock, times: number, language: string, probability: number) => {
+    for (let i = 0; i < times; i++) lock.observe(new Map([[language, probability]]));
+  };
+
+  test('is found after two sure phrases in a wrong one', async () => {
+    const { languages, found, written } = await caption(SONG);
+    expect(languages).toEqual(['hi']);
+    expect(found).toEqual([25]);
+    expect(written.map(({ by }) => by)).toEqual([...Array(5).fill('cohere'), ...Array(11).fill('turbo')]);
+  });
+
+  test('never replaces a chosen language', async () => {
+    const { checked, found, written } = await caption(SONG, { model: 'cohere', language: 'en' });
+    expect(checked).toEqual([]);
+    expect(found).toEqual([]);
+    expect(written.map(({ by }) => by)).toEqual(Array(16).fill('cohere'));
+  });
+
+  test('is not found from two sure phrases', () => {
+    const lock = new LanguageLock(undefined);
+    observe(lock, 6, 'en', 0.7);
+    observe(lock, 2, 'ru', 0.99);
+    observe(lock, 4, 'en', 0.7);
+    expect(lock.current).toBeUndefined();
+  });
+
+  test('is looked for from the start when it is detected again', () => {
+    const lock = new LanguageLock(undefined);
+    observe(lock, 5, 'hi', 0.5);
+    lock.redetect();
+    observe(lock, 5, 'hi', 0.5);
+    expect(lock.current).toBeUndefined();
+    observe(lock, 1, 'hi', 0.5);
+    expect(lock.current).toBe('hi');
   });
 });
