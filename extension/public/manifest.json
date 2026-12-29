@@ -3,7 +3,7 @@
   "name": "Earsight: Real-Time Local Subtitles",
   "short_name": "Earsight",
   "description": "Live captions for any browser tab, transcribed on your own GPU.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minimum_chrome_version": "140",
   "permissions": ["activeTab", "offscreen", "scripting", "storage", "tabCapture", "unlimitedStorage"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
