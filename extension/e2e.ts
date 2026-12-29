@@ -991,6 +991,38 @@ async function checkLongCaption() {
   await stopCaptions(popup);
 }
 
+/** The last captions can still come after the reason why captions stopped, and must not take it away. */
+async function checkCrashReason() {
+  const { page, popup } = await startCaptions('/crash-reason');
+  const reason = 'Speech detection failed, so captions stopped. Start them again. (sent by the test)';
+  const send = (...sent: Record<string, unknown>[]) =>
+    popup(`for (const event of ${JSON.stringify(sent)}) chrome.runtime.sendMessage({ target: 'ui', ...event }); undefined`);
+  const isTold = async () => (await page<string>(STATUS_TEXT)).includes(reason);
+  const becomes = async (told: boolean, problem: string) => {
+    const deadline = Date.now() + 10_000;
+    while ((await isTold()) !== told) {
+      if (Date.now() > deadline) throw new Error(problem);
+    }
+  };
+  await send({ type: 'error', message: reason });
+  await becomes(true, 'the reason was not shown');
+  await send({ type: 'listening' });
+  await becomes(false, 'the reason stayed although captions run again');
+
+  const text = 'These words came late.';
+  const caption = { text, uncertain: false, language: 'en', parts: [{ start: 0 }], startSeconds: 0, durationSeconds: 2, latencyMs: 5000 };
+  await send({ type: 'error', message: reason }, { type: 'caption', caption }, { type: 'stopped' });
+  await failsVisibly(page, popup, reason);
+  await page('new Promise((resolve) => setTimeout(resolve, 2000))');
+  if (!(await isTold())) throw new Error('the reason had left 2 s after captions stopped');
+  if (!(await page<string>(ON_SCREEN)).includes(text)) throw new Error('the late words were not shown beside the reason');
+  await page.screenshot('crash-reason');
+  await becomes(false, 'the reason stayed for good after captions stopped');
+  console.log('CRASH REASON OK: it stayed beside late words, and left by itself');
+  // Only the page was told that captions stopped.
+  await stopCaptions(popup);
+}
+
 /** A player the viewer muted is captioned on, also in its next song and during a pause. */
 async function checkMutedAhead() {
   const { page, popup } = await startCaptions('/ahead-muted');
@@ -1190,6 +1222,7 @@ try {
   await checkLostGpu();
   await checkPause();
   await checkLongCaption();
+  await checkCrashReason();
   await checkMuted();
   await checkThinBuffer();
   await checkBesidePaused();

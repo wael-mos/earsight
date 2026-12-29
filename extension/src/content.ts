@@ -259,6 +259,23 @@ async function showAhead(event: Upcoming['event'], seconds: number): Promise<voi
   else view.showSkipped(event.seconds);
 }
 
+/** Captions that still come leave the reason why they stopped on screen. */
+function followProblem({ type }: EngineEvent): void {
+  if (type === 'error') {
+    problemShown = true;
+    clearTimeout(problemTimer);
+    // Without "stopped" captions run on, and the reason must not stay for good.
+    problemTimer = setTimeout(() => {
+      problemShown = false;
+      void overlay?.then((view) => view.setStatus(undefined));
+    }, PROBLEM_VISIBLE_MS);
+  } else if (type === 'downloading' || type === 'loading' || type === 'listening') {
+    // Captions may have been started again while the problem was still shown.
+    problemShown = false;
+    clearTimeout(problemTimer);
+  }
+}
+
 async function show(event: EngineEvent): Promise<void> {
   if (event.type === 'upcoming') return feeder?.onUpcoming(event);
   if (event.type === 'ahead-refused') return feeder?.onRefused(event);
@@ -266,15 +283,14 @@ async function show(event: EngineEvent): Promise<void> {
     feeder?.stop();
     playerStates.clear();
     headStart.reset();
-    if (problemShown) problemTimer = setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
-    else await close();
+    if (!problemShown) return close();
+    clearTimeout(problemTimer);
+    problemTimer = setTimeout(() => void close(), PROBLEM_VISIBLE_MS);
     return;
   }
   if (isFrame) return event.type === 'listening' ? listen() : undefined;
-  // Captions may have been started again while the problem was still shown.
-  clearTimeout(problemTimer);
+  followProblem(event);
   const view = await open();
-  problemShown = event.type === 'error';
   switch (event.type) {
     case 'downloading': {
       const percent = Math.floor((event.loadedBytes / event.totalBytes) * 100);
@@ -292,7 +308,7 @@ async function show(event: EngineEvent): Promise<void> {
     case 'skipped':
       return view.showSkipped(event.seconds);
     case 'error':
-      return view.setStatus(event.message);
+      return view.showProblem(event.message);
   }
 }
 

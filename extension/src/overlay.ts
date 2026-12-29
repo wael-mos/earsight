@@ -127,6 +127,8 @@ export class Overlay {
   private readonly listeners = new AbortController();
   private readonly observers: { disconnect(): void }[] = [];
   private readonly hideTimer = new HeldTimers();
+  /** Why captions stopped. */
+  private problem: string | undefined;
   private hint: string | undefined;
   private hintTimer: ReturnType<typeof setTimeout> | undefined;
   /** The later pages of a caption too long for the lines on screen. */
@@ -234,7 +236,7 @@ export class Overlay {
       }
     }
     const behind = caption.latencyMs > BEHIND_MS;
-    this.setStatus(behind ? `Captions are ${Math.round(caption.latencyMs / 1000)} s behind` : undefined);
+    this.fillStatus(behind ? `Captions are ${Math.round(caption.latencyMs / 1000)} s behind` : undefined);
   }
 
   /** Shows the phrase being spoken. Words that may still change are dimmed. */
@@ -265,20 +267,24 @@ export class Overlay {
   }
 
   setStatus(text: string | undefined): void {
-    const shown = text ?? this.hint;
-    this.status.textContent = shown ?? '';
-    this.status.hidden = shown === undefined;
-    this.updateVisibility();
+    this.problem = undefined;
+    this.fillStatus(text);
+  }
+
+  /** Stays until the next `setStatus`, also while the last captions still come. */
+  showProblem(message: string): void {
+    this.problem = message;
+    this.fillStatus(undefined);
   }
 
   /** Takes the place of an empty status long enough to be read, also while captions come and go. */
   showHint(text: string): void {
     clearTimeout(this.hintTimer);
     this.hint = text;
-    this.setStatus(undefined);
+    this.fillStatus(undefined);
     this.hintTimer = setTimeout(() => {
       this.hint = undefined;
-      this.setStatus(undefined);
+      this.fillStatus(undefined);
     }, HINT_VISIBLE_MS);
   }
 
@@ -292,6 +298,13 @@ export class Overlay {
     for (const observer of this.observers) observer.disconnect();
     this.siteStyle.remove();
     this.host.remove();
+  }
+
+  private fillStatus(text: string | undefined): void {
+    const shown = this.problem ?? text ?? this.hint;
+    this.status.textContent = shown ?? '';
+    this.status.hidden = shown === undefined;
+    this.updateVisibility();
   }
 
   /** The next words are here, so the end of a live caption is shown now. What was read ahead is only dropped. */
