@@ -18,6 +18,8 @@ export interface TranscribeRequest {
   earlier?: Earlier | undefined;
   /** The sound goes on after the phrase, which was captioned like this. Only the words of the phrase are returned. Only Cohere uses it. */
   keepLike?: string;
+  /** Music covers the voice. Whisper then invents lines more often. */
+  underMusic?: boolean;
   /** Aborting makes `transcribe` reject with the abort reason as soon as it can. */
   signal?: AbortSignal;
 }
@@ -42,6 +44,11 @@ export interface Transcription {
   doubtBelow: number;
   /** Undefined when the model does not tell. */
   noSpeechProbability: number | undefined;
+  /**
+   * How much likelier the text is after its sound than after silence, as a sum of log probabilities. Undefined when
+   * that was not asked for or the model cannot tell.
+   */
+  soundGain?: number | undefined;
 }
 
 export interface LanguageDetector {

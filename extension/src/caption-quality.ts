@@ -16,6 +16,9 @@ export const THRESHOLDS = {
   repeats: 4,
   keptLength: 0.6,
   hintTokens: 5,
+  inventedTokens: 20,
+  inventedSeconds: 3,
+  soundGain: 5,
 };
 
 // Phrases Whisper tends to invent over music or silence. They can also be real, so they need a second sign.
@@ -36,7 +39,7 @@ const PHANTOMS = new Set([
   'ご視聴ありがとうございました',
 ]);
 
-const normalize = (text: string) => text.toLowerCase().replace(/^[\s\p{P}♪]+|[\s\p{P}♪]+$/gu, '');
+export const normalize = (text: string): string => text.toLowerCase().replace(/^[\s\p{P}♪]+|[\s\p{P}♪]+$/gu, '');
 
 /** True when a run of one to eight tokens repeats back to back, as in a decoder loop, but also in "No, no, no, no, no." */
 export function isLooping(tokens: number[]): boolean {
@@ -74,9 +77,29 @@ export function repeatsItself(text: string): boolean {
   return false;
 }
 
-/** The previous caption helps with punctuation but sometimes makes Whisper stumble. Then it is worth a try without. */
+/**
+ * Whether a text is worth comparing with silence, see `isInvented`. The gain can never be higher than minus the log
+ * probability after silence, so a short "Thank you." that was really said gains little too. Only music over the voice,
+ * or a phrase far too long for so few words, tells the two apart.
+ */
+export const mayBeInvented = (tokens: number[], durationSeconds: number, underMusic = false): boolean =>
+  tokens.length > 0 &&
+  tokens.length <= THRESHOLDS.inventedTokens &&
+  (underMusic || durationSeconds >= THRESHOLDS.inventedSeconds);
+
+/** True when Whisper would write the text almost as readily in silence, so its sound is not where it comes from. */
+export const isInvented = ({ soundGain }: Pick<Transcription, 'soundGain'>): boolean =>
+  soundGain !== undefined && soundGain < THRESHOLDS.soundGain;
+
+/**
+ * The previous caption helps with punctuation but sometimes makes Whisper stumble, or copy a line it invented. Then it
+ * is worth a try without.
+ */
 export const deservesRetry = (result: Transcription, durationSeconds: number, speed = 1): boolean =>
-  repeatsItself(result.text) || isLooping(result.tokens) || judge(result, durationSeconds, speed) === 'garbled';
+  repeatsItself(result.text) ||
+  isLooping(result.tokens) ||
+  isInvented(result) ||
+  judge(result, durationSeconds, speed) === 'garbled';
 
 /**
  * The tokens to give Whisper as a hint for the next phrase. A tiny caption such as "2." keeps the earlier hint,
@@ -93,6 +116,13 @@ export const isUnusable = (verdict: Verdict): boolean => verdict === 'rejected' 
 /** After earlier phrases, Cohere sometimes begins with the mark that ends the sentence before. An ellipsis is meant. */
 export const withoutStrayMark = (text: string): string => text.replace(/^(?:[\s,;:!?、。，！？]|\.(?!\.))+/u, '');
 
+/**
+ * The live words that a finished caption can fall back to. None when they are a text that turned out to be invented
+ * once the phrase was finished. Short previews are not compared with silence, so they can show one.
+ */
+export const liveWords = ({ invented }: { invented: string[] }, previewText: string): string =>
+  invented.includes(normalize(previewText)) ? '' : previewText;
+
 /** The live words that a caption cut from the start of the same phrase does not include yet. */
 export function wordsAfter(captionText: string, liveText: string): string {
   const words = (text: string) => {
@@ -108,7 +138,7 @@ export function wordsAfter(captionText: string, liveText: string): string {
 /** `speed` is how fast the player ran, because people then say more words per second. A loop is as fast as ever. */
 export function judge(result: Transcription, durationSeconds: number, speed = 1): Verdict {
   const text = normalize(result.text);
-  if (text === '') return 'rejected';
+  if (text === '' || isInvented(result)) return 'rejected';
   const { noSpeechProbability = 0, averageLogProbability, doubtBelow, tokens } = result;
   if (
     noSpeechProbability > THRESHOLDS.noSpeech &&

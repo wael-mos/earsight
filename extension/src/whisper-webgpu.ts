@@ -1,6 +1,6 @@
 import * as ort from 'onnxruntime-web/webgpu';
 import { whisper_features } from '../../rust-dsp/pkg/dsp_core.js';
-import { THRESHOLDS } from './caption-quality.ts';
+import { mayBeInvented, THRESHOLDS } from './caption-quality.ts';
 import type { ModelFiles } from './model-cache.ts';
 import { externalizeWeights } from './onnx-weights.ts';
 import { SAMPLE_RATE } from './recent-audio.ts';
@@ -69,6 +69,8 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
    * or answers "Thank you." in the middle of clear speech.
    */
   private readonly picker: TokenPicker;
+  /** The encoding of silence, kept on the graphics card. Undefined when texts are not compared with silence. */
+  private silence: ort.Tensor | undefined;
 
   private constructor(
     private readonly encoder: ort.InferenceSession,
@@ -83,7 +85,8 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
     this.picker = new TokenPicker(generation);
   }
 
-  static async load(files: ModelFiles): Promise<WhisperWebGpu> {
+  /** `findsInvented` is whether captions get a `soundGain`. */
+  static async load(files: ModelFiles, findsInvented: boolean): Promise<WhisperWebGpu> {
     await prepareGpu();
     const config = await files.json<ModelConfig>('config.json');
     const generation = await files.json<GenerationConfig>('generation_config.json');
@@ -102,7 +105,7 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
       cacheOnGpu(layers, ['decoder']),
     );
     const whisper = new WhisperWebGpu(encoder, prefill, step, config, generation, vocab);
-    await whisper.warmUp();
+    await whisper.warmUp(findsInvented);
     return whisper;
   }
 
@@ -111,8 +114,15 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
     try {
       request.signal?.throwIfAborted();
       const { timedTokens, ...decoded } = await this.decode(hidden, request.language, request);
+      request.signal?.throwIfAborted();
+      let soundGain: number | undefined;
+      if (this.silence && mayBeInvented(decoded.tokens, request.durationSeconds, request.underMusic)) {
+        const afterSound = await this.score(hidden, request.language, decoded.tokens);
+        soundGain = afterSound - (await this.score(this.silence, request.language, decoded.tokens));
+      }
       return {
         ...decoded,
+        soundGain,
         text: this.detokenize(decoded.tokens).trim(),
         segments: this.segment(timedTokens),
         givesHint: true,
@@ -135,14 +145,16 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
   }
 
   async release(): Promise<void> {
+    this.silence?.dispose();
     await Promise.all([this.encoder.release(), this.prefill.release(), this.step.release()]);
   }
 
   /** Compiles every shader so the first real caption is not slow. */
-  private async warmUp(): Promise<void> {
+  private async warmUp(findsInvented: boolean): Promise<void> {
     const samples = new Float32Array(SAMPLE_RATE);
     await this.detectLanguage(samples);
     await this.transcribe({ samples, durationSeconds: 1, language: 'en', previousTokens: [] });
+    if (findsInvented) this.silence = await this.encode(samples);
   }
 
   private async encode(samples: Float32Array): Promise<ort.Tensor> {
@@ -163,6 +175,39 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
     return new Map(ids.map((id, i) => [this.languages.get(id)!, Math.exp(scores[i]! - total)]));
   }
 
+  /** What a caption starts with when it has no hint. */
+  private startTokens(language: string): number[] {
+    const { generation, picker } = this;
+    const languageToken = generation.lang_to_id[`<|${language}|>`];
+    if (languageToken === undefined) throw new Error(`This model does not know the language "${language}".`);
+    return [
+      generation.decoder_start_token_id,
+      languageToken,
+      generation.task_to_id.transcribe,
+      picker.firstTimestamp,
+    ];
+  }
+
+  /**
+   * How likely a text is after a sound, as a sum of log probabilities. Never with the hint, because a line copied from
+   * the hint would look as if its sound supported it.
+   */
+  private async score(hidden: ort.Tensor, language: string, tokens: number[]): Promise<number> {
+    const start = this.startTokens(language);
+    const { logits, ...cache } = await this.prefill.run({
+      input_ids: tokenTensor([...start, ...tokens]),
+      encoder_hidden_states: hidden,
+    });
+    for (const tensor of Object.values(cache)) tensor.dispose();
+    const vocabSize = logits!.dims[2]!;
+    const rows = logits!.data as Float32Array;
+    return tokens.reduce((sum, token, i) => {
+      const rowStart = (start.length - 1 + i) * vocabSize;
+      const textRow = rows.subarray(rowStart, rowStart + this.generation.eos_token_id);
+      return sum + textRow[token]! - logSumExp(textRow);
+    }, 0);
+  }
+
   /** Splits the text at Whisper's timestamps. */
   private segment(timedTokens: number[]): TimedText[] {
     const pieces: { tokens: number[]; startSeconds: number }[] = [{ tokens: [], startSeconds: 0 }];
@@ -177,20 +222,11 @@ export class WhisperWebGpu implements Transcriber, LanguageDetector {
 
   private async decode(hidden: ort.Tensor, language: string, request: TranscribeRequest) {
     const { generation, picker } = this;
-    const languageToken = generation.lang_to_id[`<|${language}|>`];
-    if (languageToken === undefined) throw new Error(`This model does not know the language "${language}".`);
-
     // Whisper's vocabulary ends with startofprev, nospeech, notimestamps, in that order.
     const noSpeechToken = generation.no_timestamps_token_id - 1;
     const previousToken = generation.no_timestamps_token_id - 2;
     const context = request.previousTokens.slice(-MAX_CONTEXT_TOKENS);
-    const prompt = [
-      ...(context.length > 0 ? [previousToken, ...context] : []),
-      generation.decoder_start_token_id,
-      languageToken,
-      generation.task_to_id.transcribe,
-      picker.firstTimestamp,
-    ];
+    const prompt = [...(context.length > 0 ? [previousToken, ...context] : []), ...this.startTokens(language)];
 
     const { logits, ...firstCache } = await this.prefill.run({
       input_ids: tokenTensor(prompt),

@@ -1,5 +1,14 @@
 import { detectWith, transcribeWith, type Captioned, type LoadedModels } from './caption-models.ts';
-import { deservesRetry, isLooping, isUnusable, judge, nextHint, type Verdict } from './caption-quality.ts';
+import {
+  deservesRetry,
+  isInvented,
+  isLooping,
+  isUnusable,
+  judge,
+  nextHint,
+  normalize,
+  type Verdict,
+} from './caption-quality.ts';
 import { EarlierPhrases, join, type Sound } from './earlier-phrases.ts';
 import { LanguageLock, type LanguageGuess } from './language-lock.ts';
 import { soundAfter } from './later-sound.ts';
@@ -20,9 +29,14 @@ export interface Written {
   result: Captioned;
   verdict: Verdict;
   retried: boolean;
+  /** What Whisper invented for the phrase, normalised, also when a second try replaced it. Live words can be the same. */
+  invented: string[];
   /** The language was settled since the last phrase, so the lines before may be in another one. */
   languageFound: boolean;
 }
+
+/** Whether music covers the voice in a phrase as it was heard. */
+export const isUnderMusic = (heard: SpeechSegment): boolean => heard.withMusic !== undefined;
 
 /** Writes the phrases of one sound in order, with what the earlier ones taught about its language and words. */
 export class Captioner {
@@ -101,15 +115,19 @@ export class Captioner {
     await this.learnLanguage(heard);
     const guess = this.settled() ?? this.lock.guess(new Map());
     const segment = await this.clean(heard);
-    let result = await this.transcribe(segment, guess);
+    const underMusic = isUnderMusic(heard);
+    let result = await this.transcribe(segment, guess, undefined, underMusic);
+    const tries = [result];
     const retried = this.previousTokens.length > 0 && deservesRetry(result, segment.durationSeconds, this.speed);
     if (retried) {
       this.previousTokens = [];
-      result = await this.transcribe(segment, guess);
+      result = await this.transcribe(segment, guess, undefined, underMusic);
+      tries.push(result);
     }
+    const invented = tries.filter(isInvented).map(({ text }) => normalize(text));
     const { languageFound } = this;
     this.languageFound = false;
-    return { segment, result, verdict: this.judge(segment, result), retried, languageFound };
+    return { segment, result, verdict: this.judge(segment, result), retried, invented, languageFound };
   }
 
   /**
@@ -154,10 +172,11 @@ export class Captioner {
       samples: segment.samples,
       durationSeconds: segment.durationSeconds,
       previousTokens: [],
+      underMusic: isUnderMusic(heard),
       speed: this.speed,
       signal,
     });
-    return { segment, result, verdict: this.judge(segment, result), retried: false, languageFound: false };
+    return { segment, result, verdict: this.judge(segment, result), retried: false, invented: [], languageFound: false };
   }
 
   /** What `transcribe` needs for a phrase that is still being spoken, from which nothing is learned. */
@@ -169,12 +188,14 @@ export class Captioner {
     return { segment, guess };
   }
 
-  transcribe(phrase: Sound, guess: LanguageGuess, signal?: AbortSignal): Promise<Captioned> {
+  /** `underMusic` is about the phrase as it was heard, because taking the music out leaves no sign of it. */
+  transcribe(phrase: Sound, guess: LanguageGuess, signal?: AbortSignal, underMusic = false): Promise<Captioned> {
     return transcribeWith(this.loaded, this.settings.model, guess, {
       samples: phrase.samples,
       durationSeconds: phrase.durationSeconds,
       previousTokens: this.previousTokens,
       earlier: this.earlierPhrases.before(phrase, guess.language),
+      underMusic,
       speed: this.speed,
       ...(signal && { signal }),
     });

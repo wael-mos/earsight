@@ -1,8 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { transcribeWith } from './caption-models.ts';
 import { pageStarts } from './caption-pages.ts';
-import { deservesRetry, judge, losesWords, mayShowLive, nextHint, repeatsItself, withoutStrayMark, wordsAfter } from './caption-quality.ts';
-import { Captioner } from './captioner.ts';
+import {
+  deservesRetry,
+  judge,
+  liveWords,
+  losesWords,
+  mayBeInvented,
+  mayShowLive,
+  nextHint,
+  repeatsItself,
+  withoutStrayMark,
+  wordsAfter,
+} from './caption-quality.ts';
+import { Captioner, type Written } from './captioner.ts';
 import { DelayLine, type SoundDelay } from './delay-line.ts';
 import { DelayedCaptions } from './delayed-captions.ts';
 import { createDetokenizer, createPieceDetokenizer } from './detokenizer.ts';
@@ -10,7 +21,7 @@ import { EarlierPhrases } from './earlier-phrases.ts';
 import { nextState, STOPPED } from './engine-state.ts';
 import { FAST_SECONDS, HeadStart } from './head-start.ts';
 import { LanguageLock } from './language-lock.ts';
-import type { VoiceTurn } from './messages.ts';
+import type { SpeechSegment, VoiceTurn } from './messages.ts';
 import { modelsFor } from './models.ts';
 import { voiceMarks } from './overlay.ts';
 import { PhraseQueue } from './phrase-queue.ts';
@@ -94,6 +105,21 @@ describe('judge', () => {
   test('doubts repeated words that Whisper wrote, because it invents them over music', () => {
     const tokens = Array.from({ length: 21 }, (_, i) => [1044, 291, 13][i % 3]!);
     expect(judge(spoken({ text: 'Thank you. '.repeat(7), tokens }), 6)).toBe('uncertain');
+  });
+
+  test('compares only short texts with silence, and only of long phrases or under music', () => {
+    const tokens = (count: number) => Array.from({ length: count }, (_, i) => i);
+    expect(mayBeInvented(tokens(20), 3)).toBe(true);
+    expect(mayBeInvented(tokens(20), 2.9)).toBe(false);
+    expect(mayBeInvented(tokens(1), 1, true)).toBe(true);
+    expect(mayBeInvented(tokens(21), 8, true)).toBe(false);
+    expect(mayBeInvented([], 8, true)).toBe(false);
+  });
+
+  test('rejects text that is hardly likelier after its sound than after silence', () => {
+    expect(judge(spoken({ soundGain: 4.9 }), 3)).toBe('rejected');
+    expect(judge(spoken({ soundGain: 5.1 }), 3)).toBe('confident');
+    expect(judge(spoken({ soundGain: undefined }), 3)).toBe('confident');
   });
 });
 
@@ -278,7 +304,7 @@ describe('voice changes', () => {
     const captioner = new Captioner({ cohere }, { clean: async (heard) => heard }, { model: 'cohere', language: 'en' });
     const segment = { samples: new Float32Array(4 * SAMPLE_RATE), startSeconds: 0, durationSeconds: 4, detectedAt: 0, capped: false };
     const result = { ...spoken({ text, segments: undefined }), model: 'cohere' as const, earlier: undefined };
-    const written = { segment, result, verdict: 'confident' as const, retried: false, languageFound: false };
+    const written = { segment, result, verdict: 'confident' as const, retried: false, invented: [], languageFound: false };
     return captioner.split(written, turnsAt(0, 1.4, 2.5), enough, true);
   };
 
@@ -485,6 +511,73 @@ describe('Captioner', () => {
     expect((await captioner.write(phrase(0))).verdict).toBe('garbled');
     captioner.speed = 2;
     expect((await captioner.write(phrase(0))).verdict).toBe('confident');
+  });
+
+  const sung = (startSeconds: number) => ({ ...phrase(startSeconds), withMusic: new Float32Array(1) });
+  const realWords = { text: 'Bir gün her şey geçecek', tokens: [11, 12, 13, 14, 15], soundGain: 30 };
+  const credit = { text: 'Altyazı M.K.', tokens: [21, 22, 23, 24, 25], soundGain: 1 };
+  const thanks = { text: 'İzlediğiniz için teşekkürler.', tokens: [31, 32, 33, 34, 35], soundGain: 1 };
+
+  /**
+   * Three phrases under music in Turkish, so by Whisper. The second one is written twice: `tries` are its texts with the
+   * hint of the first one and without. Gives what became of it, and the hint of every try.
+   */
+  const writeSung = async (...tries: [Partial<Transcription>, Partial<Transcription>]) => {
+    const answers = [{}, ...tries, {}];
+    const hints: number[][] = [];
+    const transcribe = async ({ previousTokens, underMusic }: TranscribeRequest) => {
+      hints.push(previousTokens);
+      const { soundGain, ...answer } = answers.shift()!;
+      return spoken({ language: 'tr', ...answer, soundGain: underMusic ? soundGain : undefined });
+    };
+    const turbo = { transcribe, detectLanguage: async () => new Map(), release: async () => undefined };
+    // Like the real one, it leaves no sign of the music.
+    const clean = async ({ withMusic, ...segment }: SpeechSegment) => segment;
+    const captioner = new Captioner({ turbo }, { clean }, { model: 'cohere', language: 'tr' });
+    const lines: Written[] = [];
+    for (const start of [0, 4, 8]) {
+      const written = await captioner.write(sung(start));
+      captioner.remember(written, written.verdict);
+      lines.push(written);
+    }
+    return { written: lines[1]!, hints };
+  };
+
+  test('writes an invented line again without the hint, and keeps it out of the next hint', async () => {
+    const { written, hints } = await writeSung(credit, realWords);
+    expect([written.result.text, written.verdict, written.retried]).toEqual([realWords.text, 'confident', true]);
+    expect(hints).toEqual([[], spoken({}).tokens, [], realWords.tokens]);
+  });
+
+  test('leaves out a line that is invented without the hint too', async () => {
+    const { written, hints } = await writeSung(credit, thanks);
+    expect([written.verdict, written.retried]).toEqual(['rejected', true]);
+    expect(hints).toEqual([[], spoken({}).tokens, [], []]);
+  });
+
+  test('music changes nothing about what Cohere writes', async () => {
+    const thankYou = { text: 'Thank you.', tokens: [1, 2, 3], noSpeechProbability: undefined };
+    const write = async (heard: SpeechSegment) => {
+      const { result, verdict, retried, invented } = await captionerWith(() => thankYou).write(heard);
+      return { result, verdict, retried, invented };
+    };
+    const underMusic = await write(sung(0));
+    expect(underMusic).toEqual(await write(phrase(0)));
+    expect(underMusic.result.soundGain).toBeUndefined();
+    expect([underMusic.verdict, underMusic.retried, underMusic.invented]).toEqual(['confident', false, []]);
+  });
+
+  test('falls back to live words unless either try showed that they were invented', async () => {
+    const garbled = { text: 'kelime '.repeat(40) };
+    const { written: unusable } = await writeSung(garbled, garbled);
+    expect(unusable.verdict).toBe('garbled');
+    expect(liveWords(unusable, 'Altyazı M.K')).toBe('Altyazı M.K');
+    const { written: invented } = await writeSung(credit, thanks);
+    expect(liveWords(invented, 'altyazı M.K')).toBe('');
+    expect(liveWords(invented, 'İzlediğiniz için teşekkürler')).toBe('');
+    expect(liveWords(invented, realWords.text)).toBe(realWords.text);
+    const { written: replaced } = await writeSung(credit, realWords);
+    expect(liveWords(replaced, credit.text)).toBe('');
   });
 });
 

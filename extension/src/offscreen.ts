@@ -1,7 +1,7 @@
 import { AheadListener, isLastPhraseOf, mayTakeOver } from './ahead-listener.ts';
 import type { LoadedModels } from './caption-models.ts';
-import { isUnusable, losesWords, mayShowLive, wordsAfter } from './caption-quality.ts';
-import { Captioner } from './captioner.ts';
+import { isUnusable, liveWords, losesWords, mayShowLive, wordsAfter } from './caption-quality.ts';
+import { Captioner, isUnderMusic } from './captioner.ts';
 import type { SoundDelay } from './delay-line.ts';
 import { DelayedCaptions } from './delayed-captions.ts';
 import { loadInto } from './load-transcriber.ts';
@@ -310,12 +310,14 @@ class Session {
     const written = await this.captioner.write(heard);
     const { segment, result, verdict } = written;
     const { durationSeconds, startSeconds, detectedAt, capped } = segment;
-    // Words the viewer has already seen must not vanish, so a bad final result falls back to them.
+    // Words the viewer has already seen must not vanish, so a bad final result falls back to them,
+    // unless they were invented.
+    const liveText = liveWords(written, this.previewText);
     const coverage = durationSeconds / this.previewSeconds;
     const unusable = isUnusable(verdict);
-    const keepLive = unusable || losesWords(result.text, this.previewText, coverage);
-    const text = keepLive ? this.previewText : result.text;
-    const liveRest = capped ? wordsAfter(text, this.previewText) : '';
+    const keepLive = unusable || losesWords(result.text, liveText, coverage);
+    const text = keepLive ? liveText : result.text;
+    const liveRest = capped ? wordsAfter(text, liveText) : '';
     const uncertain = keepLive || verdict === 'uncertain';
     const heardTurns = (await turns) ?? [];
     this.forgetPreview();
@@ -342,7 +344,7 @@ class Session {
     if (this.ahead?.active) return;
     const { segment, guess } = await this.captioner.prepare(heard, signal);
     const [result, speaker] = await Promise.all([
-      this.captioner.transcribe(segment, guess, signal),
+      this.captioner.transcribe(segment, guess, signal, isUnderMusic(heard)),
       this.previewSpeaker ?? voices.recognise(segment),
     ]);
     signal.throwIfAborted();
