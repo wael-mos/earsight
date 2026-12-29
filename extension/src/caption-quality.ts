@@ -123,16 +123,22 @@ export const withoutStrayMark = (text: string): string => text.replace(/^(?:[\s,
 export const liveWords = ({ invented }: { invented: string[] }, previewText: string): string =>
   invented.includes(normalize(previewText)) ? '' : previewText;
 
+/** Where each word of a text starts. */
+function wordStarts(text: string): number[] {
+  const breaks = breaksOf(text);
+  return [0, ...breaks.map(({ next }) => next)].filter((start, i) => text.slice(start, breaks[i]?.end) !== '');
+}
+
+/** The live words up to a cut, by how much of their sound comes before it, because they have no times. */
+export function wordsUntil(liveText: string, coverage: number): string {
+  const starts = wordStarts(liveText);
+  return liveText.slice(0, starts[Math.round(starts.length * coverage)]).trimEnd();
+}
+
 /** The live words that a caption cut from the start of the same phrase does not include yet. */
 export function wordsAfter(captionText: string, liveText: string): string {
-  const words = (text: string) => {
-    const breaks = breaksOf(text);
-    return [0, ...breaks.map(({ next }) => next)]
-      .map((start, i) => ({ word: text.slice(start, breaks[i]?.end), start }))
-      .filter(({ word }) => word !== '');
-  };
-  const rest = words(liveText)[words(captionText).length];
-  return rest ? liveText.slice(rest.start).trim().replace(/\s+/g, ' ') : '';
+  const rest = wordStarts(liveText)[wordStarts(captionText).length];
+  return rest === undefined ? '' : liveText.slice(rest).trim().replace(/\s+/g, ' ');
 }
 
 /** `speed` is how fast the player ran, because people then say more words per second. A loop is as fast as ever. */

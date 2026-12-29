@@ -1,6 +1,6 @@
 import { AheadListener, isLastPhraseOf, mayTakeOver } from './ahead-listener.ts';
 import type { LoadedModels } from './caption-models.ts';
-import { isUnusable, liveWords, losesWords, mayShowLive, wordsAfter } from './caption-quality.ts';
+import { isUnusable, liveWords, losesWords, mayShowLive, wordsAfter, wordsUntil } from './caption-quality.ts';
 import { Captioner, isUnderMusic } from './captioner.ts';
 import type { SoundDelay } from './delay-line.ts';
 import { DelayedCaptions } from './delayed-captions.ts';
@@ -171,7 +171,9 @@ class Session {
 
   /** The capture ID expires within seconds, so the tab is captured before any model is downloaded. */
   static async open(streamId: string, settings: EngineSettings, tabId: number): Promise<Session> {
-    const session = new Session(await TabCapture.open(streamId, () => enqueue(stop)), settings, tabId);
+    let opened: Session | undefined;
+    const capture = await TabCapture.open(streamId, () => stopOnly(() => opened));
+    const session = (opened = new Session(capture, settings, tabId));
     session.ready = session.prepare().catch((error: unknown) => {
       if (session.cancelled.signal.aborted) return;
       publish({ target: 'ui', type: 'error', message: describeError(error) });
@@ -226,7 +228,7 @@ class Session {
           type: 'error',
           message: `Speech detection failed, so captions stopped. Start them again. (${event.message})`,
         });
-        enqueue(stop);
+        stopOnly(() => this);
     }
   }
 
@@ -294,9 +296,18 @@ class Session {
     );
   }
 
+  /** Ends everything, also when the capture cannot be closed. That error is thrown at the end. */
   async close(): Promise<void> {
     this.cancelled.abort();
-    await this.capture.close();
+    try {
+      await this.capture.close();
+    } finally {
+      await this.finish();
+    }
+  }
+
+  /** What was heard until now is still captioned. */
+  private async finish(): Promise<void> {
     await this.ready;
     if (!this.listening) return;
     await this.ahead?.close();
@@ -316,8 +327,10 @@ class Session {
     const coverage = durationSeconds / this.previewSeconds;
     const unusable = isUnusable(verdict);
     const keepLive = unusable || losesWords(result.text, liveText, coverage);
-    const text = keepLive ? liveText : result.text;
-    const liveRest = capped ? wordsAfter(text, liveText) : '';
+    // The next phrase has the words after a cut again.
+    const liveUntilCut = capped ? wordsUntil(liveText, coverage) : liveText;
+    const text = keepLive ? liveWords(written, liveUntilCut) : result.text;
+    const liveRest = capped ? wordsAfter(keepLive ? liveUntilCut : text, liveText) : '';
     const uncertain = keepLive || verdict === 'uncertain';
     const heardTurns = (await turns) ?? [];
     this.forgetPreview();
@@ -326,14 +339,14 @@ class Session {
       ? splitCaption([], heardTurns, durationSeconds)
       : await this.captioner.split(written, heardTurns, AbortSignal.any([nextWaits!, AbortSignal.timeout(MAX_SPLIT_MS)]), true);
     this.captioner.remember(written, keepLive && !unusable ? 'uncertain' : verdict);
-    if (text === '') {
-      if (verdict === 'garbled') this.show({ target: 'ui', type: 'skipped', seconds: durationSeconds }, startSeconds);
-      return;
+    if (text !== '') {
+      const { language } = result;
+      const latencyMs = epochNow() - detectedAt;
+      const caption = { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs };
+      this.show({ target: 'ui', type: 'caption', caption }, startSeconds);
+    } else if (verdict === 'garbled') {
+      this.show({ target: 'ui', type: 'skipped', seconds: durationSeconds }, startSeconds);
     }
-    const { language } = result;
-    const latencyMs = epochNow() - detectedAt;
-    const caption = { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs };
-    this.show({ target: 'ui', type: 'caption', caption }, startSeconds);
     if (liveRest) {
       this.publishPreview(liveRest, this.previewSeconds - durationSeconds, detectedAt, startSeconds + durationSeconds);
     }
@@ -378,15 +391,34 @@ let session: Session | undefined;
 
 async function stop(): Promise<void> {
   if (!session) return;
-  await session.close();
+  try {
+    await session.close();
+  } catch (error) {
+    // Before "stopped", after which the page is told nothing more.
+    publish({ target: 'ui', type: 'error', message: describeError(error) });
+  }
+  // Not earlier, because the speech worker reports to it that it has stopped.
   session = undefined;
   await deliver({ target: 'ui', type: 'stopped' });
 }
 
+/**
+ * What ends one session must not stop another one that was started meanwhile. Which one it is, is asked when its turn
+ * comes, because the sound of the tab can end before the session around it exists.
+ */
+function stopOnly(ended: () => Session | undefined): void {
+  void enqueue(async () => {
+    if (session === ended()) await stop();
+  });
+}
+
 /** onnxruntime cannot leave a broken graphics device, not even with new models. The next start gets a new engine. */
 async function quit(): Promise<void> {
-  await stop();
-  window.close();
+  try {
+    await stop();
+  } finally {
+    window.close();
+  }
 }
 
 async function run(command: EngineCommand): Promise<void> {

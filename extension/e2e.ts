@@ -736,17 +736,22 @@ async function findEngine() {
   return targetInfos.find(({ url }) => url.endsWith('/offscreen.html'));
 }
 
-/** The workers that detect speech, in the order they started. Those that start later are added. */
-async function watchSpeechWorkers(): Promise<string[]> {
+async function attachEngine(): Promise<string> {
   const engine = await findEngine();
   if (!engine) throw new Error('the engine is not running');
+  return attach(engine.targetId);
+}
+
+/** The workers that detect speech, in the order they started. Those that start later are added. */
+async function watchSpeechWorkers(): Promise<string[]> {
+  const engine = await attachEngine();
   const workers: string[] = [];
   // Workers can only be reached through the page that started them.
   browser.events.on('Target.attachedToTarget', (worker: { sessionId: string; targetInfo: { url: string } }) => {
     if (worker.targetInfo.url.endsWith('/speech-worker.js')) workers.push(worker.sessionId);
   });
   const options = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
-  await browser.send('Target.setAutoAttach', options, await attach(engine.targetId));
+  await browser.send('Target.setAutoAttach', options, engine);
   return workers;
 }
 
@@ -797,6 +802,74 @@ async function checkCrash() {
   const { text } = await firstLine(page);
   console.log(`CRASH OK: told twice, and captioned after each new start: ${text}`);
   await stopCaptions(afterwards);
+}
+
+/** Changes, once, how the engine closes the sound of the tab. `body` closes it with `close.call(this)`. */
+async function changeNextClose(body: string) {
+  const engine = evaluateIn(await attachEngine());
+  await engine(`(() => {
+    const { close } = AudioContext.prototype;
+    AudioContext.prototype.close = async function () {
+      AudioContext.prototype.close = close;
+      ${body}
+    };
+  })()`);
+  return engine;
+}
+
+/** The first event of this type since the popup opened, also if it still has to come. */
+const firstEvent = (popup: Page, type: string) => popup<EngineEvent>(`new Promise((resolve, reject) => {
+  setTimeout(() => reject(new Error('the engine did not report: ${type}')), 20000);
+  const check = (m) => { if (m.type === '${type}') resolve(m); };
+  events.forEach(check);
+  chrome.runtime.onMessage.addListener(check);
+})`);
+
+/** When the sound of the tab cannot be closed properly, captions still end, say why, and can be started again. */
+async function checkFailedStop() {
+  const { page, popup } = await startCaptions('/failed-stop');
+  // It is really closed, so closing it a second time would fail as well.
+  await changeNextClose(`await close.call(this); throw new Error('broken by the test');`);
+  await stopCaptions(popup);
+  await firstEvent(popup, 'stopped');
+  await failsVisibly(page, popup, 'broken by the test');
+  const { popup: afterwards } = await startCaptions('/failed-stop', {}, page);
+  const { text } = await firstLine(page);
+  console.log(`FAILED STOP OK: told, and captioned after the next start: ${text}`);
+  await stopCaptions(afterwards);
+}
+
+/** A crash while another start already waits ends only the captions that were running. */
+async function checkCrashBesideStart() {
+  const { popup } = await startCaptions('/crash-beside-start');
+  const next = await openPage(`${SITE}/start-beside-crash`);
+  const [worker] = await watchSpeechWorkers();
+  const engine = await changeNextClose(`
+    isClosing.resolve(true);
+    await mayClose.promise;
+    await close.call(this);
+  `);
+  await engine(`globalThis.isClosing = Promise.withResolvers(); globalThis.mayClose = Promise.withResolvers(); undefined`);
+  // `startCaptions` would take the message about the crash for its own.
+  await popup(`chrome.tabs.query({}).then((tabs) => {
+    const tab = tabs.find(({ url }) => url === '${SITE}/start-beside-crash');
+    globalThis.started = chrome.runtime.sendMessage({ target: 'background', type: 'start', tabId: tab.id });
+  })`);
+  await engine(`new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error('the second start did not close the first captions')), 10000);
+    isClosing.promise.then(resolve);
+  })`);
+  await breakWorker(worker);
+  await firstEvent(popup, 'error');
+  await engine('mayClose.resolve(); undefined');
+  const reply = await popup<{ ok: boolean; message?: string }>('started');
+  if (!reply.ok) throw new Error(`the start beside a crash failed: ${reply.message}`);
+  await next('clip.loop = true; clip.play()');
+  // The page is told nothing after such a start, because the end of the first captions came after it.
+  const { caption } = await firstEvent(popup, 'caption');
+  console.log(`CRASH BESIDE START OK: the new captions went on: ${caption!.text}`);
+  await next('clip.pause()');
+  await stopCaptions(popup);
 }
 
 /** A reset of the graphics card, as by its driver or by sleep, must not need a reload of the extension. */
@@ -1111,6 +1184,8 @@ try {
   await checkLeaving('paused');
   await checkLeaving('playing');
   await checkCrash();
+  await checkFailedStop();
+  await checkCrashBesideStart();
   await checkAheadCrash();
   await checkLostGpu();
   await checkPause();

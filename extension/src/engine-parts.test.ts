@@ -12,6 +12,7 @@ import {
   repeatsItself,
   withoutStrayMark,
   wordsAfter,
+  wordsUntil,
 } from './caption-quality.ts';
 import { Captioner, type Written } from './captioner.ts';
 import { DelayLine, type SoundDelay } from './delay-line.ts';
@@ -368,6 +369,28 @@ test('wordsAfter keeps the live words that come after a cut', () => {
 test('wordsAfter finds the words after a cut in languages without spaces', () => {
   expect(wordsAfter('今日はいい天気です。', '今日はいい天気です明日は雨が降ります')).toBe('明日は雨が降ります');
   expect(wordsAfter('今天天气很好。', '今天天气很好我们去公园吧')).toBe('我们去公园吧');
+});
+
+test('wordsUntil keeps as many live words as the cut phrase has of their sound', () => {
+  const live = 'to capture a regiment a detachment or';
+  expect([0.5, 1, 1.2].map((coverage) => wordsUntil(live, coverage))).toEqual(['to capture a regiment', live, live]);
+  // Eleven words, of which half is rounded up to six.
+  const japanese = '今日はいい天気です明日は雨が降ります';
+  expect([0.5, 1, 1.2].map((coverage) => wordsUntil(japanese, coverage))).toEqual(['今日はいい天気です明日', japanese, japanese]);
+  expect(wordsUntil('', 0.5)).toBe('');
+});
+
+test('wordsUntil and wordsAfter together give every live word once', () => {
+  for (const [live, space] of [
+    ['to capture a regiment a detachment or', ' '],
+    ['今日はいい天気です明日は雨が降ります', ''],
+  ] as const) {
+    for (const coverage of [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.2]) {
+      const start = wordsUntil(live, coverage);
+      const rest = wordsAfter(start, live);
+      expect(rest ? start + space + rest : start).toBe(live);
+    }
+  }
 });
 
 describe('LanguageLock', () => {
