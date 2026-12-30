@@ -27,6 +27,7 @@ import { modelsFor } from './models.ts';
 import { voiceMarks } from './overlay.ts';
 import { PhraseQueue } from './phrase-queue.ts';
 import { RecentAudio, SAMPLE_RATE } from './recent-audio.ts';
+import { tabMute } from './tab-capture.ts';
 import type { TranscribeRequest, Transcription } from './transcriber.ts';
 import { audioOf, findRuns, likeliestClasses, splitCaption, timeSentences } from './voice-changes.ts';
 import { VoiceTracker } from './voice-tracker.ts';
@@ -713,6 +714,32 @@ describe('nextState', () => {
     const failed = nextState(listening, { target: 'ui', type: 'error', message: 'GPU lost' });
     expect(nextState(failed, { target: 'ui', type: 'stopped' })).toEqual({ ...STOPPED, problem: 'GPU lost' });
     expect(nextState(listening, { target: 'ui', type: 'stopped' })).toEqual(STOPPED);
+  });
+});
+
+describe('tabMute', () => {
+  const [captioned, stopped] = [{ phase: 'listening' as const }, { phase: 'stopped' as const }];
+
+  test('mutes the captioned tab from the start, and no other one', () => {
+    expect(tabMute({ silent: true, phase: 'starting', mutedBy: undefined })).toBe(true);
+    expect(tabMute({ silent: true, ...captioned, mutedBy: undefined })).toBe(true);
+    expect(tabMute({ silent: true, ...stopped, mutedBy: undefined })).toBeUndefined();
+  });
+
+  test('leaves a muted tab muted after captions stopped', () => {
+    expect(tabMute({ silent: true, ...stopped, mutedBy: 'earsight' })).toBeUndefined();
+  });
+
+  test('unmutes its own tabs when the viewer wants sound, also while stopped', () => {
+    for (const state of [captioned, stopped]) expect(tabMute({ silent: false, ...state, mutedBy: 'earsight' })).toBe(false);
+  });
+
+  test('leaves alone what somebody else muted, and tabs that are heard', () => {
+    for (const state of [captioned, stopped]) {
+      // Muting it once more would make it Earsight's, and unmute it later.
+      for (const silent of [true, false]) expect(tabMute({ silent, ...state, mutedBy: 'other' })).toBeUndefined();
+      expect(tabMute({ silent: false, ...state, mutedBy: undefined })).toBeUndefined();
+    }
   });
 });
 

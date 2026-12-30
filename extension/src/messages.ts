@@ -1,6 +1,7 @@
 import type { SoundDelay } from './delay-line.ts';
 import type { ModelName } from './models.ts';
 import type { PlayerRank, PlayerState } from './player-state.ts';
+import type { SaidLine } from './transcript.ts';
 
 export interface EngineSettings {
   model: ModelName;
@@ -9,7 +10,9 @@ export interface EngineSettings {
 }
 
 export type EngineCommand =
-  | { target: 'engine'; type: 'start'; streamId: string; tabId: number; settings: EngineSettings }
+  | { target: 'engine'; type: 'start'; streamId: string; tabId: number; settings: EngineSettings; silent: boolean }
+  /** Whether the sound of the tab is kept from the speakers from now on. */
+  | { target: 'engine'; type: 'silent'; silent: boolean }
   | AheadCommand
   /**
    * The page's player plays music protected by DRM, which cannot be read ahead. It runs fast until it is ahead of what
@@ -58,14 +61,20 @@ export interface FilePart {
 
 export type FileReply = { ok: true; part: FilePart } | { ok: false; message: string };
 
+/** What a frame tells the page around it, through the service worker. */
+export type FrameReport =
+  /** What its players do, because the captions of the page follow them. */
+  | { type: 'players'; state: PlayerState }
+  /** A line it has shown, for the list in the page. `video` and `title` are of its video, known only in this frame. */
+  | { type: 'line'; line: SaidLine; video: string; title: string };
+
 export type BackgroundCommand =
   | { target: 'background'; type: 'start'; tabId: number }
   | { target: 'background'; type: 'redetect' }
   | { target: 'background'; type: 'stop' }
   /** From a frame that has just loaded, which may hold a player. */
   | { target: 'background'; type: 'frame' }
-  /** From a frame, whose players the captions in the page around it follow. */
-  | { target: 'background'; type: 'players'; state: PlayerState }
+  | ({ target: 'background' } & FrameReport)
   /** Asks for a part of a plain sound file that the page plays. Answered with a `FileReply`. */
   | { target: 'background'; type: 'read-file'; url: string; start: number; length: number };
 
@@ -87,6 +96,8 @@ export interface Caption {
   durationSeconds: number;
   /** From the end of the phrase being detected to the caption being ready. */
   latencyMs: number;
+  /** When the page's player played its beginning, in epoch milliseconds. Unknown when read ahead or played late. */
+  startedAt?: number;
 }
 
 /** The words heard so far in the phrase being spoken. */
@@ -129,14 +140,14 @@ export interface OverlayMessage {
   event: EngineEvent;
 }
 
-/** Tells the page what the players in one of its frames do. */
-export interface PlayersMessage {
-  target: 'page';
-  frameId: number;
-  state: PlayerState;
-}
+export type PageCommand =
+  | ({ target: 'page'; frameId: number } & FrameReport)
+  /** From the popup: whether anything was said in this page. Answered with a boolean. */
+  | { target: 'page'; type: 'has-lines' }
+  /** From the popup: opens the list of what was said. */
+  | { target: 'page'; type: 'read-lines' };
 
-export type Message = EngineCommand | BackgroundCommand | EngineEvent | OverlayMessage | PlayersMessage;
+export type Message = EngineCommand | BackgroundCommand | EngineEvent | OverlayMessage | PageCommand;
 
 export type Reply = { ok: true } | { ok: false; message: string };
 

@@ -36,11 +36,11 @@ To update, replace the files in the same `earsight` folder, press the reload arr
 
 - Words appear while they are spoken. Dimmed words may still change.
 - Drag the captions to move them. Double-click them to put them back.
-- Point at the captions and choose **Earlier captions** to read what you missed.
+- Point at the captions and choose **Earlier captions** to read what you missed. You can search it, click a time to jump there, and save it as text or subtitles. After you stop, **Read what was said** in the popup opens the same list. It is gone once the page is closed or loaded again.
 - The popup sets the spoken language (or finds it), the caption model, text size, colours and the number of lines.
 - **Mark who is talking** starts a new speaker's words with a dash and a colour. It can still take one person for two.
 
-You can mute a video that Earsight reads ahead, and its captions go on. Elsewhere, muting the player also silences what Earsight hears, so turn its sound down very low instead, or lower your speakers.
+You can mute a video that Earsight reads ahead, and its captions go on. Elsewhere, muting the player also silences what Earsight hears, so turn on **Keep captioned tabs silent** in the popup instead and leave the player's sound on.
 
 ### When the captions appear
 
@@ -55,6 +55,7 @@ The first time you start captions on another site, Chrome asks whether Earsight 
 
 Two switches in the popup:
 
+- **Keep captioned tabs silent**, off at first, gives you captions without any sound, on every site. The tab stays muted after you stop, so nothing suddenly gets loud. Turn the switch off to hear it again.
 - **Read ahead on every site**, off at first, allows all sites at once. Sites that play plain sound files, such as Audiomack and Bandcamp, need it.
 - **Get ahead of protected music**, on at first, is for copy-protected music, as on Spotify, which cannot be read ahead. The site's player runs one and a half times as fast for 18 s after play and after each skip, and Earsight plays its sound to you at normal speed. After that it is 9 s ahead of what you hear, and captions come before the singing. The progress bar on the site is ahead too. Protected video, as on Netflix, stays on time and is captioned live.
 

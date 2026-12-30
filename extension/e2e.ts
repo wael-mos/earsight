@@ -2,8 +2,9 @@
 // Then restarts the browser and checks that the model is not downloaded again.
 // Models are served from ../bench/models (see `bun run models` there).
 import { createReadStream } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchChromium, unpackedExtensionId } from '../tools/chromium.ts';
 
@@ -23,6 +24,9 @@ const SCREENSHOTS = join(import.meta.dirname, 'dist-e2e-screenshots');
 const PAGE = `<!doctype html><title>clip</title>
 <style>body { margin: 0; background: #ddd } video { display: block; width: 100%; height: 100vh; background: linear-gradient(#456, #a75) }</style>
 <video id="clip" src="/clip.wav"></video>`;
+
+// Only an address that a script gives the player is read ahead before it plays.
+const TRANSCRIPT_PAGE = PAGE.replace('<title>clip', '<title>Read ahead').replace(' src="/clip.wav"></video>', `></video><script>clip.src = '/clip-90s.mp3';</script>`);
 
 // Plays the clip three times from a MediaSource, the way YouTube plays its videos, with all of it downloaded at once.
 const AHEAD_PAGE = `<!doctype html><title>ahead</title><video id="clip"></video><script type="module">
@@ -139,13 +143,19 @@ globalThis.ready = (async () => {
 // As Spotify plays: a video element without a picture that is not on the page.
 const DELAY_PAGE = delayPage(`clip.src = '/clip.wav';`);
 
-// A minute and a half of speech, long enough to get ahead of. As a WAV, it cannot be read ahead.
-const DELAY_LONG_PAGE = delayPage(`
-  const speech = (await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await (await fetch('/clip-90s.mp3')).arrayBuffer())).getChannelData(0);
+/** Makes a WAV file of samples at 48 kHz. Its sound is not read ahead. */
+const WAV_OF = `(speech) => {
   const wav = new DataView(new ArrayBuffer(44 + speech.length * 2));
   [0x52494646, 0, 0x57415645, 0x666d7420, 0, 0, 0, 0, 0, 0x64617461].forEach((word, i) => wav.setUint32(i * 4, word));
   [[4, 36 + speech.length * 2], [16, 16], [20, 0x10001], [24, 48000], [28, 96000], [32, 0x100002], [40, speech.length * 2]].forEach(([at, value]) => wav.setUint32(at, value, true));
   speech.forEach((sample, i) => wav.setInt16(44 + i * 2, sample * 32767, true));
+  return wav;
+}`;
+
+// A minute and a half of speech, long enough to get ahead of. As a WAV, it cannot be read ahead.
+const DELAY_LONG_PAGE = delayPage(`
+  const speech = (await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await (await fetch('/clip-90s.mp3')).arrayBuffer())).getChannelData(0);
+  const wav = (${WAV_OF})(speech);
   clip.src = URL.createObjectURL(new Blob([wav]));
   document.body.append(clip);
 `);
@@ -226,7 +236,7 @@ fetch('/clip.mp3').then((response) => response.blob()).then((file) => { clip.src
 interface EngineEvent {
   type: string;
   at: number;
-  caption?: { text: string; latencyMs: number };
+  caption?: { text: string; latencyMs: number; startSeconds: number; durationSeconds: number };
   preview?: { text: string; latencyMs: number };
   stream?: string;
   startSeconds?: number;
@@ -250,6 +260,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/muted': ['text/html', MUTED_PAGE],
   '/thin-buffer': ['text/html', THIN_PAGE],
   '/live-beside-paused': ['text/html', MUTED_PAGE],
+  '/transcript': ['text/html', TRANSCRIPT_PAGE],
   '/ahead-mp4': ['text/html', AHEAD_MP4_PAGE],
   '/clip.mp3': ['audio/mpeg', speechMp3.subarray(0, 260_000)],
   '/clip-90s.mp3': ['audio/mpeg', speechMp3.subarray(0, 720_000)],
@@ -268,6 +279,7 @@ const PAGES: Record<string, [string, string | Buffer]> = {
   '/after-song.js': ['text/javascript', ''],
   '/ahead-file': ['text/html', aheadFilePage('/clip.mp3')],
   '/ahead-file-long': ['text/html', aheadFilePage('/long.mp3')],
+  '/silent-frame': ['text/html', AHEAD_FRAME_PAGE],
   '/delay': ['text/html', DELAY_PAGE],
   '/delay-ahead': ['text/html', DELAY_LONG_PAGE],
   '/delay-end': ['text/html', DELAY_PAGE],
@@ -315,6 +327,12 @@ let browser = await launchChromium(browserName, flags, undefined, { sound: true 
 /** Reloading the extension right after a stop can leave the old offscreen document half closed, and start then hangs. */
 let loadedIn: typeof browser | undefined;
 
+/** Keeps the profile, and with it the models. */
+async function restartBrowser() {
+  await browser.quit();
+  browser = await launchChromium(browserName, flags, browser.profile, { sound: true });
+}
+
 async function attach(targetId: string): Promise<string> {
   return (await browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true })).sessionId;
 }
@@ -331,8 +349,11 @@ function evaluateIn(sessionId: string) {
   };
 }
 
-async function openPage(url: string) {
-  const sessionId = await attach(await browser.openWindow(url));
+const KEY_CODES = { Tab: 9, Enter: 13, Escape: 27 };
+
+/** `script` runs before those of the page. */
+async function openPage(url: string, script?: string) {
+  const sessionId = await attach(await browser.openWindow(script ? 'about:blank' : url));
   const evaluate = evaluateIn(sessionId);
   const screenshot = async (name: string) => {
     const { data } = await browser.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -349,15 +370,31 @@ async function openPage(url: string) {
     await browser.send('Page.navigate', { url: address }, sessionId);
     await loaded(address);
   };
-  await loaded(url);
-  return Object.assign(evaluate, { screenshot, goTo });
+  const press = async (key: keyof typeof KEY_CODES) => {
+    // Without it, a page in a window behind another one has no focus.
+    await browser.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId);
+    const event = { key, code: key, windowsVirtualKeyCode: KEY_CODES[key], ...(key === 'Enter' && { text: '\r' }) };
+    await browser.send('Input.dispatchKeyEvent', { type: 'keyDown', ...event }, sessionId);
+    await browser.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event }, sessionId);
+  };
+  const resize = (size: { width: number; height: number }) =>
+    browser.send('Emulation.setDeviceMetricsOverride', { ...size, deviceScaleFactor: 1, mobile: false }, sessionId);
+  const write = (text: string) => browser.send('Input.insertText', { text }, sessionId);
+  if (script) {
+    await browser.send('Page.enable', {}, sessionId);
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: script }, sessionId);
+    await goTo(url);
+  } else await loaded(url);
+  return Object.assign(evaluate, { screenshot, goTo, press, resize, write });
 }
 type Page = Awaited<ReturnType<typeof openPage>>;
 
-/** All lines shown so far, one after another. */
+/** All lines shown so far, one after another. The page keeps them after captions stopped, and has each only once. */
 const OVERLAY_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('.panel')?.textContent).join('')`;
 /** Only the lines that have not left yet. */
 const ON_SCREEN = OVERLAY_TEXT.replace('.panel', '.phrases');
+/** The same without live words. */
+const FINISHED_ON_SCREEN = `[...document.querySelectorAll('div[popover]')].flatMap((host) => [...host.shadowRoot.querySelectorAll('.phrases .phrase:not(:has(.tentative))')]).map((phrase) => phrase.textContent).join('')`;
 
 async function startCaptions(path = '/', settings: Record<string, unknown> = {}, opened?: Page) {
   if (loadedIn !== browser) {
@@ -438,31 +475,33 @@ async function hasLine(popup: Page, line: EngineEvent, shown: string) {
 }
 
 /** What has been shown once the clip has played on to this position. */
-const shownAt = (page: Page, position: number, overlayText = OVERLAY_TEXT) => page<string>(`(async () => {
+const shownAt = (page: Page, position: number) => page<string>(`(async () => {
   await clip.play();
   await new Promise((resolve) => { clip.ontimeupdate = () => { if (clip.currentTime > ${position}) resolve(); }; });
   clip.pause();
-  return ${overlayText};
+  return ${OVERLAY_TEXT};
 })()`);
 
 /** What has been shown once the clip has played this long from this position. */
-async function shownAfter(page: Page, position: number, seconds: number, overlayText = OVERLAY_TEXT) {
+async function shownAfter(page: Page, position: number, seconds: number) {
   await page(`clip.currentTime = ${position}; undefined`);
-  return shownAt(page, position + seconds, overlayText);
+  return shownAt(page, position + seconds);
 }
 
 /** Sound that is already downloaded has to be captioned before it is heard, and shown when the video gets there. */
 async function checkAhead(path: string, { inFrame = false, improves = false } = {}) {
   const { page, popup } = await startCaptions(path);
   if (inFrame && !(await page<boolean>(`addPlayer('/ahead-mp4')`))) throw new Error('the player frame did not load');
-  const overlayText = inFrame ? OVERLAY_TEXT.replace('document.', `document.querySelector('iframe').contentDocument.`) : OVERLAY_TEXT;
   const lines = improves ? await improvedLines(popup) : await linesAhead(popup, 3);
-  if (await page<string>(overlayText)) throw new Error('a caption was shown before its time');
+  if (await page<string>(OVERLAY_TEXT)) throw new Error('a caption was shown before its time');
   console.log(lines.map(({ startSeconds, event }) => `${startSeconds!.toFixed(1)} s: ${event?.caption?.text}`).join('\n'));
-  const first = await shownAfter(page, 0, lines[0]!.startSeconds! + 1, overlayText);
+  const first = await shownAfter(page, 0, lines[0]!.startSeconds! + 1);
   if (!(await hasLine(popup, lines[0]!, first))) throw new Error(`the first line was not shown in time: ${first}`);
+  // The page lists the lines of its frames, but they are shown over their player.
+  const onScreen = await page<string>(inFrame ? ON_SCREEN.replace('document.', `document.querySelector('iframe').contentDocument.`) : ON_SCREEN);
+  if (!(await hasLine(popup, lines[0]!, onScreen))) throw new Error(`the first line is not on screen: ${onScreen}`);
   const later = lines.at(-1)!;
-  const skipped = await shownAfter(page, later.startSeconds! + 0.5, 1, overlayText);
+  const skipped = await shownAfter(page, later.startSeconds! + 0.5, 1);
   // The clip repeats its words, so those shown before the skip must not count.
   if (!(await hasLine(popup, later, skipped.slice(first.length)))) throw new Error(`nothing was shown after a skip: ${skipped}`);
   const live = (await popup<EngineEvent[]>('events')).filter(({ type }) => type === 'caption' || type === 'preview' || type === 'error');
@@ -510,7 +549,10 @@ async function checkImproved() {
   if (wordsNow !== words) throw new Error(`the words on screen changed from "${words}" to "${wordsNow}"`);
   expectNew(await shownAt(page, second.startSeconds! + 1), 'Better words', 'in the second line');
   expectNew(await shownAfter(page, first.startSeconds!, 1), 'Other words', 'after a skip back');
-  expectNew(await shownAt(page, second.startSeconds!), 'Better words', 'after the first line');
+  // The list has this line already.
+  expectNew(await shownAt(page, second.startSeconds!), '', 'after the first line');
+  const again = await page<string>(ON_SCREEN);
+  if (!again.includes('Better words')) throw new Error(`the second line is not on screen again: ${again}`);
   await sendImproved(popup, first, 'Late words');
   // Playing on gives the page time to show them, if it wrongly would.
   expectNew(await shownAt(page, second.startSeconds! + 1), '', 'after better words for a line that is over');
@@ -531,7 +573,7 @@ async function checkNextTrack() {
   await stopCaptions(popup);
 }
 
-const STATUS_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('[role=status]')?.textContent).join('')`;
+const STATUS_TEXT = `[...document.querySelectorAll('div[popover]')].map((host) => host.shadowRoot?.querySelector('.status')?.textContent).join('')`;
 
 /** A page that was open before Earsight came: its track is captioned live, with a hint, and its next one is read ahead. */
 async function checkOpenPage(opened: Page) {
@@ -641,7 +683,8 @@ async function startProtected(path: string, settings: Record<string, unknown> = 
 async function firstLine(page: Page) {
   const playedAt = await page<number>('clip.play().then(() => Date.now())');
   while (Date.now() - playedAt < 14_000) {
-    const text = await page<string>(OVERLAY_TEXT);
+    // Not from the list, which still has the lines from before a new start.
+    const text = await page<string>(FINISHED_ON_SCREEN);
     if (text.toLowerCase().includes('bonsoir')) return { text, after: (Date.now() - playedAt) / 1000 };
   }
   throw new Error('the first line was not shown within 14 s of play');
@@ -685,6 +728,9 @@ async function checkHeadStart() {
   const early = lineSeconds + 0.25 - (Date.now() - playedAt) / 1000;
   if (early < 0 || early > 1.5) throw new Error(`the line was shown ${early.toFixed(1)} s before it is heard`);
   if (!text.includes('LibriVox')) throw new Error(`the first lines are missing: ${text}`);
+  // Its player runs ahead of what is heard, so lines only have the time of day, in parentheses.
+  const timed = (await listedLines(page)).filter(({ time, canJump }) => canJump || !time.startsWith('('));
+  if (timed.length > 0) throw new Error(`lines of protected music have a time in the video: ${JSON.stringify(timed)}`);
   console.log(`HEAD START OK: speed at first, muted, unmuted and later: ${ran}; a line was shown ${early.toFixed(1)} s before it is heard`);
   await stopCaptions(popup);
 }
@@ -894,6 +940,187 @@ async function checkLostGpu() {
   const { text } = await firstLine(page);
   console.log(`LOST GPU OK: told while captions ran, and captioned after each new start: ${text}`);
   await stopCaptions(later);
+}
+
+/** Measures what the engine sends to the speakers, and tells the popup when a capture begins and ends. */
+async function watchSound(popup: Page) {
+  await popup(`globalThis.captures = []; chrome.runtime.onMessage.addListener((m) => { if (m.target === 'test') captures.push(m); }); undefined`);
+  const engine = evaluateIn(await attachEngine());
+  await engine(`(() => {
+    const meters = [];
+    const sound = (globalThis.sound = { peak: 0, longestGap: 0, readAt: performance.now() });
+    sound.read = () => {
+      // A meter holds the last 0.68 s, so a longer gap between two readings would miss sound.
+      sound.longestGap = Math.max(sound.longestGap, performance.now() - sound.readAt);
+      sound.readAt = performance.now();
+      for (const meter of meters) {
+        const samples = new Float32Array(meter.fftSize);
+        meter.getFloatTimeDomainData(samples);
+        for (const sample of samples) sound.peak = Math.max(sound.peak, Math.abs(sample));
+      }
+    };
+    setInterval(sound.read, 100);
+    const { connect } = AudioNode.prototype;
+    AudioNode.prototype.connect = function (to, ...rest) {
+      if (to instanceof AudioDestinationNode) {
+        const meter = new AnalyserNode(this.context, { fftSize: 32768 });
+        connect.call(this, meter);
+        meters.push(meter);
+      }
+      return connect.call(this, to, ...rest);
+    };
+    const tell = (type) => void chrome.runtime.sendMessage({ target: 'test', type, at: Date.now() }).catch(() => undefined);
+    const { getUserMedia } = MediaDevices.prototype;
+    MediaDevices.prototype.getUserMedia = function (...args) {
+      tell('begins');
+      return getUserMedia.apply(this, args);
+    };
+    const { stop } = MediaStreamTrack.prototype;
+    MediaStreamTrack.prototype.stop = function () {
+      tell('ends');
+      return stop.call(this);
+    };
+  })()`);
+  return engine;
+}
+
+/** Notes when Earsight mutes and unmutes tabs. The tab in `mutedByViewer` looks as if the viewer had muted it. */
+async function watchMutes() {
+  const { targetInfos } = await browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+  const worker = targetInfos.find(({ url }) => url === `chrome-extension://${id}/background.js`);
+  if (!worker) throw new Error('the service worker is not running');
+  const background = evaluateIn(await attach(worker.targetId));
+  await background(`(() => {
+    globalThis.mutes = [];
+    const { update, query } = chrome.tabs;
+    chrome.tabs.update = async (tabId, changes) => {
+      const tab = await update.call(chrome.tabs, tabId, changes);
+      if ('muted' in changes) mutes.push({ tabId, muted: changes.muted, at: Date.now() });
+      return tab;
+    };
+    chrome.tabs.query = async (filter) => {
+      const tabs = await query.call(chrome.tabs, filter);
+      return tabs.map((tab) => (tab.id === globalThis.mutedByViewer ? { ...tab, mutedInfo: { muted: true, reason: 'user' } } : tab));
+    };
+    if (chrome.tabs.update === update || chrome.tabs.query === query) throw new Error('the changes of tabs cannot be watched');
+  })()`);
+  return background;
+}
+
+/** With the switch on, nothing is heard of a captioned tab, and captions still come. */
+async function checkSilent() {
+  const page = await openPage(`${SITE}/silent`);
+  // The engine is there after this, and can be measured from the first moment of the next start.
+  const { popup } = await startCaptions('/silent', {}, page);
+  await stopCaptions(popup);
+  const engine = await watchSound(popup);
+  const background = await watchMutes();
+  const tabAt = (path: string) => popup<number>(`chrome.tabs.query({}).then((tabs) => tabs.find(({ url }) => url === '${SITE}${path}').id)`);
+  const isMuted = (tabId: number) => popup<boolean>(`chrome.tabs.get(${tabId}).then(({ mutedInfo }) => mutedInfo.muted)`);
+  const setSwitch = (silent: boolean) => popup(`chrome.storage.local.set({ silent: ${silent} })`);
+  const becomes = async (tabId: number, muted: boolean, when: string) => {
+    const deadline = Date.now() + 5_000;
+    while ((await isMuted(tabId)) !== muted) {
+      if (Date.now() > deadline) throw new Error(`the tab is ${muted ? 'not muted' : 'still muted'} ${when}`);
+    }
+  };
+  const peakBecomes = async (heard: boolean, when: string) => {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const peak = await engine<number>('sound.peak = 0; new Promise((resolve) => setTimeout(() => resolve(sound.peak), 1500))');
+      if (heard ? peak > 0.01 : peak === 0) return peak;
+      if (Date.now() > deadline) throw new Error(`the peak is ${peak} ${when}`);
+    }
+  };
+  const tab = await tabAt('/silent');
+  /** The page plays aloud where the tab is not muted outside of a capture, which the engine cannot measure. */
+  const expectMutedAt = async (type: 'begins' | 'ends', when: string) => {
+    const at = await popup<number | undefined>(`captures.findLast((m) => m.type === '${type}')?.at`);
+    if (at === undefined) throw new Error(`no capture ${type} ${when}`);
+    const mutes = await background<{ tabId: number; muted: boolean; at: number }[]>('mutes');
+    const last = mutes.findLast((mute) => mute.tabId === tab && mute.at <= at);
+    if (!last?.muted) throw new Error(`the tab was not muted before the capture ${type} ${when}`);
+  };
+
+  // It plays already, so that sound from the first moment would be measured.
+  await page('clip.loop = true; clip.play()');
+  const { popup: second } = await startCaptions('/silent', { silent: true }, page);
+  await expectMutedAt('begins', 'at the start');
+  const { text } = await firstLine(page);
+  const silence = await engine<{ peak: number; longestGap: number }>('sound.read(); ({ peak: sound.peak, longestGap: sound.longestGap })');
+  if (silence.peak > 0) throw new Error(`with the switch on, sound was heard with a peak of ${silence.peak}`);
+  if (silence.longestGap > 600) throw new Error(`the sound was not measured for ${silence.longestGap} ms`);
+  await setSwitch(false);
+  const heard = await peakBecomes(true, 'after the switch was turned off');
+  await becomes(tab, false, 'after the switch was turned off');
+  await setSwitch(true);
+  await peakBecomes(false, 'after the switch was turned on');
+  await becomes(tab, true, 'after the switch was turned on');
+  // As the viewer can in the browser. Stopping has to mute it again, before the page plays aloud.
+  await popup(`chrome.tabs.update(${tab}, { muted: false })`);
+  await background(`mutes.push({ tabId: ${tab}, muted: false, at: Date.now() }); undefined`);
+  await stopCaptions(second);
+  await expectMutedAt('ends', 'at Stop');
+  await becomes(tab, true, 'after Stop');
+  console.log(`SILENT OK: captioned with a peak of 0, heard with ${heard.toFixed(2)} after the switch was turned off: ${text}`);
+
+  // Not with `startCaptions`, which clears the settings first and so gives every tab its sound back.
+  const captionBriefly = async (tabId: number) => {
+    const reply = await popup<{ ok: boolean; message?: string }>(
+      `chrome.runtime.sendMessage({ target: 'background', type: 'start', tabId: ${tabId} })`,
+    );
+    if (!reply.ok) throw new Error(`start failed: ${reply.message}`);
+    await stopCaptions(popup);
+  };
+  await openPage(`${SITE}/silent-next`);
+  const nextTab = await tabAt('/silent-next');
+  await captionBriefly(nextTab);
+  await openPage(`${SITE}/silent-viewer`);
+  const viewersTab = await tabAt('/silent-viewer');
+  await background(`globalThis.mutedByViewer = ${viewersTab}; undefined`);
+  await captionBriefly(viewersTab);
+  for (const each of [tab, nextTab]) await becomes(each, true, 'after others were captioned');
+  await setSwitch(false);
+  for (const each of [tab, nextTab]) await becomes(each, false, 'after the switch was turned off while stopped');
+  // Answered only once the switch has been followed for every tab.
+  await popup(`chrome.runtime.sendMessage({ target: 'background', type: 'stop' })`);
+  const changed = await background<boolean>(`mutes.some(({ tabId }) => tabId === ${viewersTab})`);
+  if (changed) throw new Error('a tab that the viewer muted was changed');
+  console.log('SILENT OK: two tabs got their sound back while stopped, and one that the viewer muted was left alone');
+
+  // Captions that end by themselves must not let the page play aloud either.
+  const { popup: crashing } = await startCaptions('/silent', { silent: true }, page);
+  const [worker] = await watchSpeechWorkers();
+  await breakWorker(worker);
+  await failsVisibly(page, crashing, 'Speech detection failed');
+  await expectMutedAt('ends', 'after a crash');
+  await becomes(tab, true, 'after a crash');
+  const { popup: losing } = await startCaptions('/silent', { silent: true }, page);
+  await browser.send('Browser.crashGpuProcess');
+  await failsVisibly(page, losing, 'The graphics card was reset');
+  await expectMutedAt('ends', 'after the graphics card was lost');
+  await becomes(tab, true, 'after the graphics card was lost');
+  await page('clip.pause()');
+  console.log('SILENT OK: muted before the capture ended, also after a crash and a lost graphics card');
+
+  const isTold = async (place: string, words: string, name: string) => {
+    const deadline = Date.now() + 20_000;
+    while (!(await quiet<string>(STATUS_TEXT.replace('document.', place))).includes(words)) {
+      if (Date.now() > deadline) throw new Error(`the viewer was not told about ${name}`);
+    }
+  };
+  const quiet = await openPage(`${SITE}/silent-volume`);
+  const { popup: withoutVolume } = await startCaptions('/silent-volume', { silent: true }, quiet);
+  await quiet('clip.volume = 0; clip.play()');
+  await isTold('document.', 'You will not hear it', 'a player with volume 0');
+  await stopCaptions(withoutVolume);
+  await quiet.goTo(`${SITE}/silent-frame`);
+  const { popup: inFrame } = await startCaptions('/silent-frame', {}, quiet);
+  if (!(await quiet<boolean>(`addPlayer('/silent-player')`))) throw new Error('the player frame did not load');
+  await quiet(`clip.muted = true; ${PLAY_ENGLISH}`);
+  await isTold(`document.querySelector('iframe').contentDocument.`, 'Keep captioned tabs silent', 'a muted player in a frame');
+  console.log('SILENT OK: told about a player with volume 0 and a muted one in a frame');
+  await stopCaptions(inFrame);
 }
 
 /** When only reading ahead crashes, the sound is captioned live instead. */
@@ -1126,6 +1353,270 @@ async function checkThinBuffer() {
   await stopCaptions(popup);
 }
 
+interface ListedLine {
+  /** Only of the first line of a video. */
+  title?: string;
+  time: string;
+  text: string;
+  canJump: boolean;
+}
+
+const PANEL = `document.querySelector('div[popover]')?.shadowRoot`;
+const isListOpen = (page: Page) => page<boolean>(`${PANEL}?.querySelector('.transcript').checkVisibility() === true`);
+const listedLines = (page: Page) => page<ListedLine[]>(`[...${PANEL}.querySelectorAll('.row')].map((row) => {
+  const time = row.querySelector('.time');
+  const { textContent: text } = row.querySelector('.phrase');
+  return { title: row.dataset.title, time: time.dataset.time, text, canJump: time.localName === 'button' };
+})`);
+
+/** Presses Tab until the focus is on what this selector names. */
+async function tabTo(page: Page, selector: string) {
+  for (let presses = 0; presses < 12; presses++) {
+    await page.press('Tab');
+    if (await page<boolean>(`${PANEL}?.activeElement?.matches('${selector}') === true`)) return;
+  }
+  throw new Error(`the Tab key does not reach ${selector}`);
+}
+
+async function openList(page: Page) {
+  await tabTo(page, '.history');
+  await page.press('Enter');
+  if (!(await page<boolean>(`${PANEL}.activeElement?.type === 'search'`))) throw new Error('the search field did not get the focus');
+}
+
+/** Clicks a button of the list and returns the file that the browser saves. */
+async function savedBy(page: Page, label: string, folder: string) {
+  await browser.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: folder, eventsEnabled: true });
+  const saved = Promise.withResolvers<{ name: string; text: string }>();
+  let name = '';
+  const onBegin = ({ suggestedFilename }: { suggestedFilename: string }) => { name = suggestedFilename; };
+  const onProgress = ({ guid, state }: { guid: string; state: string }) => {
+    if (state === 'completed') readFile(join(folder, guid), 'utf8').then((text) => saved.resolve({ name, text }), saved.reject);
+  };
+  browser.events.on('Browser.downloadWillBegin', onBegin).on('Browser.downloadProgress', onProgress);
+  const late = setTimeout(() => saved.reject(new Error(`"${label}" saved no file`)), 10_000);
+  try {
+    await page(`[...${PANEL}.querySelectorAll('.tools button')].find((button) => button.textContent === '${label}').click()`);
+    return await saved.promise;
+  } finally {
+    clearTimeout(late);
+    browser.events.off('Browser.downloadWillBegin', onBegin).off('Browser.downloadProgress', onProgress);
+  }
+}
+
+const withoutDoubt = (text: string) => text.replace(/ \(\?\)$/, '');
+
+/** The lines of a subtitle file, with their start in seconds. */
+const subtitlesIn = (file: string) =>
+  file.trim().split('\n\n').map((cue) => {
+    const [, times, ...text] = cue.split('\n');
+    const [hours, minutes, seconds] = times!.split(' --> ')[0]!.replace(',', '.').split(':').map(Number);
+    return { at: hours! * 3600 + minutes! * 60 + seconds!, text: withoutDoubt(text.join(' ')) };
+  });
+
+/** What was said can be searched, jumped to, saved, and read again after captions stopped. */
+async function checkTranscript() {
+  const folder = await mkdtemp(join(tmpdir(), 'earsight-saved-'));
+  try {
+    await checkTranscriptIn(folder);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+/** Of the clip that is captioned live: where it is paused, where it goes on at speed 1.5, and where it stops. */
+const PAUSE_AT = 14;
+const FASTER_FROM = 25;
+const LIVE_UNTIL = 38;
+/** Where speech without pauses begins in its clip. */
+const CUT_SPEECH_AT = 1;
+
+async function checkTranscriptIn(folder: string) {
+  const { page, popup } = await startCaptions('/transcript', { language: 'en' });
+  const knownLines = async (count: number) =>
+    (await linesAhead(popup, count)).map(({ startSeconds, event }) => ({ at: startSeconds!, text: event?.caption?.text ?? '' }));
+  let known = await knownLines(5);
+
+  // Read ahead: found with the keyboard, jumped to and saved.
+  await shownAfter(page, 0, known[3]!.at + 1);
+  known = await knownLines(5);
+  await openList(page);
+  const ahead = await listedLines(page);
+  const word = 'LibriVox';
+  const hits = ahead.filter(({ text }) => text.includes(word)).length;
+  if (hits < 2) throw new Error(`"${word}" was said ${hits} times, so this proves nothing: ${JSON.stringify(ahead)}`);
+  await page.write(word.toLowerCase());
+  await page.press('Enter');
+  const count = await page<string>(`${PANEL}.querySelector('.count').textContent`);
+  if (count !== `2 of ${hits}`) throw new Error(`after Enter, the search says "${count}" and not "2 of ${hits}"`);
+  await page.resize({ width: 1280, height: 720 });
+  const inBothColors = async (size: string) => {
+    for (const [name, color] of [['light', '#ddd'], ['dark', '#111']]) {
+      await page(`clip.style.background = document.body.style.background = '${color}'; undefined`);
+      await page.screenshot(`transcript-${size}-${name}`);
+    }
+  };
+  await inBothColors('large');
+  // Captions go to a player with a picture, which the clip does not have.
+  await page(`(async () => {
+    const canvas = document.createElement('canvas');
+    Object.assign(canvas, { width: 480, height: 270 }).getContext('2d').fillRect(0, 0, 480, 270);
+    const picture = (globalThis.picture = document.createElement('video'));
+    picture.muted = true;
+    picture.srcObject = canvas.captureStream();
+    picture.style = 'position: fixed; left: 400px; top: 400px; width: 480px; height: 270px';
+    document.body.append(picture);
+    await picture.play();
+    dispatchEvent(new Event('resize'));
+  })()`);
+  await inBothColors('small');
+  await page(`picture.remove(); clip.style.background = document.body.style.background = ''; undefined`);
+  await tabTo(page, 'button.time');
+  const wanted = known.find(({ text }) => text === ahead.filter(({ text }) => text.includes(word))[1]!.text)!;
+  await page.press('Enter');
+  const reached = await page<number>('clip.currentTime');
+  if (Math.abs(reached - wanted.at) > 0.5) throw new Error(`the jump went to ${reached} s and not to ${wanted.at} s`);
+  const text = await savedBy(page, 'Save text', folder);
+  const aheadNow = await listedLines(page);
+  const inText = withoutDoubt(text.text.trim()).split('\n').map(withoutDoubt).join('\n');
+  const inList = ['Read ahead', '', ...aheadNow.map(({ time, text }) => `${time} ${text}`)].join('\n');
+  if (inText !== inList || text.name !== 'Read ahead.txt') throw new Error(`${text.name} is not what the list says: ${text.text}; list: ${inList}`);
+  const subtitles = await savedBy(page, 'Save subtitles', folder);
+  const isInOrder = subtitlesIn(subtitles.text).every(({ at, text }, i) => text === aheadNow[i]?.text && Math.abs(at - known[i]!.at) < 0.01);
+  if (!isInOrder || subtitles.name !== 'Read ahead.srt') throw new Error(`${subtitles.name} is not what the list says: ${subtitles.text}`);
+  await page.press('Escape');
+  if (await isListOpen(page)) throw new Error('Escape did not close the list');
+  if (!(await page<boolean>(`${PANEL}.activeElement?.matches('.history') === true`))) throw new Error('the button did not get the focus back');
+  console.log(`TRANSCRIPT OK: read ahead, searched, jumped to ${reached.toFixed(1)} s and saved ${aheadNow.length} lines`);
+
+  await linesAhead(popup, 1, ({ startSeconds }) => startSeconds! > LIVE_UNTIL - 4);
+  known = await knownLines(5);
+  // The same speech again, live and as another video in the same player.
+  await page(`document.title = 'Live'; fetch('/clip-90s.mp3').then((response) => response.blob()).then((file) => {
+    clip.src = URL.createObjectURL(file);
+    return clip.play();
+  })`);
+  await shownAt(page, PAUSE_AT);
+  await page('new Promise((resolve) => setTimeout(resolve, 1500))');
+  // Without a pause, after which a phrase can begin with more silence than the same one read ahead.
+  await page(`clip.addEventListener('timeupdate', function change() {
+    if (clip.currentTime < ${FASTER_FROM}) return;
+    clip.playbackRate = 1.5;
+    clip.removeEventListener('timeupdate', change);
+  })`);
+  await shownAt(page, LIVE_UNTIL);
+  const lastLines = () => page('new Promise((resolve) => setTimeout(resolve, 2500))');
+  await lastLines();
+  await openList(page);
+  const mixed = await listedLines(page);
+  // A last live line of the video before may have come after the change.
+  const earlier = mixed.findIndex(({ title }) => title === 'Live');
+  if (mixed[0]!.title !== 'Read ahead' || earlier < 1 || !mixed.every(({ canJump }, i) => canJump === i >= earlier)) throw new Error(`only lines of the present video should have a button: ${JSON.stringify(mixed)}`);
+  const live = subtitlesIn((await savedBy(page, 'Save subtitles', folder)).text);
+  if (live.length !== mixed.length - earlier) throw new Error(`${live.length} subtitles for ${mixed.length - earlier} lines of the present video`);
+  const beginningOf = (text: string) => text.toLowerCase().replace(/[^a-z ]/g, '').split(' ').slice(0, 3).join(' ');
+  const offs = known.flatMap(({ at, text }) => {
+    const line = live.find((line) => beginningOf(line.text) === beginningOf(text) && Math.abs(line.at - at) < 5);
+    return line ? [{ at, off: line.at - at }] : [];
+  });
+  for (const [from, to] of [[0, PAUSE_AT], [PAUSE_AT, FASTER_FROM], [FASTER_FROM, LIVE_UNTIL]] as const) {
+    if (!offs.some(({ at }) => at >= from && at < to)) throw new Error(`no line between ${from} and ${to} s to compare: ${JSON.stringify(live)}`);
+  }
+  const described = offs.map(({ at, off }) => `${at.toFixed(1)} s: ${off.toFixed(2)}`).join(', ');
+  if (offs.some(({ off }) => Math.abs(off) > 0.5)) throw new Error(`live lines are more than 0.5 s off: ${described}`);
+  console.log(`TRANSCRIPT OK: live times are off by (in s, with a pause at ${PAUSE_AT} s and speed 1.5 from ${FASTER_FROM} s) ${described}`);
+  await page.press('Escape');
+
+  // Speech without pauses is cut after 8 s, at a place that can be seconds before.
+  const before = (await popup<EngineEvent[]>('events')).length;
+  await page(`(async () => {
+    const speech = (await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await (await fetch('/clip-90s.mp3')).arrayBuffer())).getChannelData(0);
+    const samples = Array(${CUT_SPEECH_AT} * 48000).fill(0);
+    for (let at = 25.5 * 48000; at < 45 * 48000; at += 960) {
+      const piece = speech.subarray(at, at + 960);
+      if (piece.some((sample) => Math.abs(sample) > 0.03)) samples.push(...piece);
+    }
+    document.title = 'Without pauses';
+    clip.src = URL.createObjectURL(new Blob([(${WAV_OF})(samples)]));
+    clip.playbackRate = 1;
+    await clip.play();
+  })()`);
+  await shownAt(page, CUT_SPEECH_AT + 11);
+  await lastLines();
+  const captions = (await popup<EngineEvent[]>('events')).slice(before).flatMap(({ caption }) => caption ?? []);
+  const [first, second] = captions;
+  const isCut = first && second && Math.abs(first.startSeconds + first.durationSeconds - second.startSeconds) < 0.1;
+  if (!isCut || first.durationSeconds > 7.2) throw new Error(`no phrase was cut long before it was detected, so this proves nothing: ${JSON.stringify(captions)}`);
+  await openList(page);
+  const [cut] = subtitlesIn((await savedBy(page, 'Save subtitles', folder)).text);
+  const cutOff = cut!.at - CUT_SPEECH_AT;
+  if (Math.abs(cutOff) > 0.5) throw new Error(`a cut phrase is ${cutOff.toFixed(2)} s off: ${cut!.text}`);
+  console.log(`TRANSCRIPT OK: a phrase cut after ${first.durationSeconds.toFixed(1)} s is off by ${cutOff.toFixed(2)} s`);
+  await page.press('Escape');
+
+  // A player in a frame shows its own captions, and the page lists them.
+  const inFrame = await page<string>(`new Promise((resolve) => {
+    const frame = document.createElement('iframe');
+    frame.src = '/ahead-mp4';
+    frame.onload = () => resolve((globalThis.framed = frame.contentWindow.clip).src);
+    document.body.append(frame);
+  })`);
+  const [line] = await linesAhead(popup, 1, isOf(inFrame));
+  await page(`new Promise((resolve) => {
+    framed.ontimeupdate = () => { if (framed.currentTime > ${line!.startSeconds! + 1}) resolve(framed.pause()); };
+    framed.play();
+  })`);
+  const listed = await listedLines(page);
+  if (!listed.some(({ canJump }) => canJump)) throw new Error('the video of the page lost its buttons');
+  const framed = listed.find(({ title }) => title === 'ahead mp4');
+  if (!framed || framed.time !== '0:00' || framed.canJump || !(await hasLine(popup, line!, framed.text))) throw new Error(`the line of the player in the frame is not in the list: ${JSON.stringify(listed)}`);
+  const hasButton = await page<boolean>(`${PANEL.replace('document.', `document.querySelector('iframe').contentDocument.`)}.querySelector('.history').checkVisibility()`);
+  if (hasButton) throw new Error('the frame has a button for a list of its own');
+  console.log(`TRANSCRIPT OK: the page lists the line of a player in a frame: ${framed.text}`);
+
+  // After a stop, the popup opens the list again.
+  await stopCaptions(popup);
+  const isGone = async () => !(await page<boolean>(`document.querySelector('div[popover]') !== null`));
+  const becomes = async (condition: () => Promise<boolean>, problem: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!(await condition())) if (Date.now() > deadline) throw new Error(problem);
+  };
+  await becomes(isGone, 'the overlay stayed after captions stopped');
+  // The popup has no tab of its own in the browser. Here it has, and must take the captioned one for the active tab.
+  const overPage = `{
+    const { query } = chrome.tabs;
+    chrome.tabs.query = async (filter) => {
+      const tabs = await query.call(chrome.tabs, filter.active ? {} : filter);
+      return filter.active ? tabs.filter(({ url }) => url === '${SITE}/transcript') : tabs;
+    };
+  }`;
+  const readFromPopup = async () => {
+    const opened = await openPage(`chrome-extension://${id}/popup.html`, overPage);
+    await becomes(() => opened<boolean>(`document.getElementById('read').checkVisibility()`), 'the popup does not offer to read what was said');
+    await opened.screenshot('popup-read');
+    await opened(`document.getElementById('read').click()`);
+    await becomes(() => isListOpen(page), 'the popup did not open the list');
+    const { length } = await listedLines(page);
+    if (length < listed.length) throw new Error(`${length} of ${listed.length} lines are left after captions stopped`);
+  };
+  await readFromPopup();
+  await page.screenshot('transcript-stopped');
+  await page.press('Escape');
+  await becomes(isGone, 'the closed list left something on the page');
+  await readFromPopup();
+  await page('document.querySelector("iframe").remove()');
+  const { popup: next } = await startCaptions('/transcript', { language: 'en' }, page);
+  if (!(await isListOpen(page))) throw new Error('a new start closed the list');
+  await page('clip.currentTime = 0; clip.play()');
+  await becomes(async () => (await page<string>(ON_SCREEN)) !== '', 'no captions came beside the open list');
+  await page('clip.pause()');
+  await stopCaptions(next);
+  await becomes(async () => (await page<string>(ON_SCREEN)) === '', 'captions stayed after a stop beside the open list');
+  if (!(await isListOpen(page))) throw new Error('a stop closed the list that was being read');
+  console.log(`TRANSCRIPT OK: ${listed.length} lines were read again from the popup after a stop, and beside a new start`);
+  await page.press('Escape');
+}
+
 /** As the popup and the shortcut do: a start while captions run would drop the new tab's first events. */
 function stopCaptions(popup: Page) {
   return popup(`new Promise((resolve, reject) => {
@@ -1186,8 +1677,7 @@ try {
   );
   console.log(`finals ${latencies.join(', ')} ms after each phrase ended`);
 
-  await browser.quit();
-  browser = await launchChromium(browserName, flags, browser.profile, { sound: true });
+  await restartBrowser();
   const opened = await openPage(`${SITE}/ahead-open`);
   await opened(`playTrack('audio/mpeg', '/clip.mp3', 2)`);
   const requestsBefore = modelRequests;
@@ -1220,6 +1710,9 @@ try {
   await checkCrashBesideStart();
   await checkAheadCrash();
   await checkLostGpu();
+  // A browser whose graphics process crashed three times no longer uses the graphics card.
+  await restartBrowser();
+  await checkSilent();
   await checkPause();
   await checkLongCaption();
   await checkCrashReason();
@@ -1227,6 +1720,7 @@ try {
   await checkThinBuffer();
   await checkBesidePaused();
   await checkOwnTracks();
+  await checkTranscript();
 } finally {
   await browser.quit();
   await browser.deleteProfile();

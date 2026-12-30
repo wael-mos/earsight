@@ -10,6 +10,7 @@ import {
   epochNow,
   type AheadCommand,
   type AheadSound,
+  type Caption,
   type EngineCommand,
   type EngineEvent,
   type EngineSettings,
@@ -165,14 +166,18 @@ class Session {
     this.capture.delay(state, fast, at);
   }
 
+  silence(on: boolean): void {
+    this.capture.silence(on);
+  }
+
   followSpeed(speed: number): void {
     this.captioner.speed = speed;
   }
 
   /** The capture ID expires within seconds, so the tab is captured before any model is downloaded. */
-  static async open(streamId: string, settings: EngineSettings, tabId: number): Promise<Session> {
+  static async open(streamId: string, settings: EngineSettings, tabId: number, silent: boolean): Promise<Session> {
     let opened: Session | undefined;
-    const capture = await TabCapture.open(streamId, () => stopOnly(() => opened));
+    const capture = await TabCapture.open(streamId, silent, () => stopOnly(() => opened));
     const session = (opened = new Session(capture, settings, tabId));
     session.ready = session.prepare().catch((error: unknown) => {
       if (session.cancelled.signal.aborted) return;
@@ -342,7 +347,9 @@ class Session {
     if (text !== '') {
       const { language } = result;
       const latencyMs = epochNow() - detectedAt;
-      const caption = { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs };
+      const caption: Caption = { text, uncertain, language, parts, startSeconds, durationSeconds, latencyMs };
+      // Not from the latency, because a phrase that was cut had ended up to 4 s before it was detected.
+      if (!this.delayed) caption.startedAt = this.capture.playedAt(startSeconds);
       this.show({ target: 'ui', type: 'caption', caption }, startSeconds);
     } else if (verdict === 'garbled') {
       this.show({ target: 'ui', type: 'skipped', seconds: durationSeconds }, startSeconds);
@@ -429,9 +436,11 @@ async function run(command: EngineCommand): Promise<void> {
   }
   if (command.type === 'sound-delay') return session?.delaySound(command.state, command.fast, command.at);
   if (command.type === 'speed') return session?.followSpeed(command.speed);
+  if (command.type === 'silent') return session?.silence(command.silent);
   if (command.type !== 'start' && command.type !== 'stop') return session?.hearAhead(command);
   await stop();
-  if (command.type === 'start') session = await Session.open(command.streamId, command.settings, command.tabId);
+  if (command.type !== 'start') return;
+  session = await Session.open(command.streamId, command.settings, command.tabId, command.silent);
 }
 
 let tasks: Promise<void> = Promise.resolve();

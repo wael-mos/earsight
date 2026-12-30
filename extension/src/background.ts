@@ -8,12 +8,13 @@ import {
   type EngineEvent,
   type FilePart,
   type FileReply,
+  type FrameReport,
   type Message,
-  type PlayersMessage,
+  type PageCommand,
   type Reply,
 } from './messages.ts';
-import type { PlayerState } from './player-state.ts';
 import { loadSettings } from './settings.ts';
+import { tabMute } from './tab-capture.ts';
 
 let tasks: Promise<unknown> = Promise.resolve();
 /** Runs state changes one after another, so that none overwrites another. */
@@ -74,13 +75,42 @@ async function joinFrame({ tab, frameId }: chrome.runtime.MessageSender): Promis
   await chrome.tabs.sendMessage(tab.id, { target: 'overlay', event: { target: 'ui', type: 'listening' } }, { frameId });
 }
 
-/** Captions of a player in a frame are often shown by the page around it, which cannot see that player. */
-async function tellPage({ tab, frameId }: chrome.runtime.MessageSender, playerState: PlayerState): Promise<void> {
+/** The page around a frame follows its players and lists its lines, but cannot see into it. */
+async function tellPage({ tab, frameId }: chrome.runtime.MessageSender, report: FrameReport): Promise<void> {
   const { tabId } = await loadState();
   if (tab?.id === undefined || frameId === undefined || tabId !== tab.id) return;
-  const message: PlayersMessage = { target: 'page', frameId, state: playerState };
+  const message: PageCommand = { ...report, target: 'page', frameId };
   // The frame may have told this because the whole page is closing.
   await chrome.tabs.sendMessage(tab.id, message, { frameId: 0 }).catch(() => undefined);
+}
+
+/**
+ * Mutes the captioned tab if the viewer wants silence, and otherwise unmutes every tab that Earsight muted, because the
+ * state does not know the earlier ones. Runs in order, so that the last choice counts. Returns what the viewer wants.
+ */
+async function muteTabs(): Promise<boolean> {
+  const { silent } = await loadSettings();
+  const state = await loadState();
+  for (const { id, mutedInfo } of await chrome.tabs.query({})) {
+    if (id === undefined) continue;
+    const phase = id === state.tabId ? state.phase : 'stopped';
+    const mutedBy = !mutedInfo?.muted ? undefined : mutedInfo.extensionId === chrome.runtime.id ? 'earsight' : 'other';
+    const muted = tabMute({ silent, phase, mutedBy });
+    if (muted === undefined) continue;
+    // The tab may just have been closed, and captions must start and stop all the same.
+    await chrome.tabs.update(id, { muted }).catch((error: unknown) => console.warn('A tab could not be muted or unmuted', error));
+  }
+  return silent;
+}
+
+/** The viewer turned the switch. A page without a content script could not tell the engine. */
+async function followSwitch(): Promise<void> {
+  const silent = await muteTabs();
+  if ((await loadState()).phase === 'stopped') return;
+  // Not awaited: an engine that is ending answers late, and its last captions pass through here.
+  tellEngine({ target: 'engine', type: 'silent', silent }).catch((error: unknown) =>
+    console.error('The engine did not follow the switch', error),
+  );
 }
 
 async function start(tabId: number): Promise<void> {
@@ -90,14 +120,22 @@ async function start(tabId: number): Promise<void> {
     throw new Error('The browser does not allow extensions on this page. Try a normal website.', { cause });
   }
   await ensureEngine();
-  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-  const { model, language } = await loadSettings();
   await inOrder(() => saveState({ ...STOPPED, phase: 'starting', tabId }));
+  const { model, language } = await loadSettings();
+  const silent = await inOrder(muteTabs);
+  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
   const settings = language === 'auto' ? { model } : { model, language };
-  await tellEngine({ target: 'engine', type: 'start', streamId, tabId, settings });
+  await tellEngine({ target: 'engine', type: 'start', streamId, tabId, settings, silent });
+  // The engine could not follow a switch that was turned before it had this tab.
+  if ((await loadSettings()).silent !== silent) await inOrder(followSwitch);
 }
 
-const stop = () => tellEngine({ target: 'engine', type: 'stop' });
+async function stop(): Promise<void> {
+  // Before the capture ends, because the page plays aloud from then on. The viewer may have unmuted the tab meanwhile.
+  await inOrder(muteTabs);
+  await tellEngine({ target: 'engine', type: 'stop' });
+}
+
 const playOnTime = () => tellEngine({ target: 'engine', type: 'sound-delay', state: 'off', fast: false, at: Date.now() });
 
 async function run(command: BackgroundCommand): Promise<void> {
@@ -139,8 +177,8 @@ chrome.runtime.onMessage.addListener((message: Message, sender, reply: (reply: R
     void inOrder(() => joinFrame(sender)).catch((error: unknown) => console.error('Captions could not join a frame', error));
     return false;
   }
-  if (message.type === 'players') {
-    void inOrder(() => tellPage(sender, message.state));
+  if (message.type === 'players' || message.type === 'line') {
+    void inOrder(() => tellPage(sender, message));
     return false;
   }
   if (message.type === 'read-file') {
@@ -171,6 +209,11 @@ const syncAheadSites = () =>
 chrome.runtime.onInstalled.addListener(syncAheadSites);
 chrome.permissions.onAdded.addListener(syncAheadSites);
 chrome.permissions.onRemoved.addListener(syncAheadSites);
+
+chrome.storage.local.onChanged.addListener((changes) => {
+  if (!('silent' in changes)) return;
+  void inOrder(followSwitch).catch((error: unknown) => console.error('The switch could not be followed', error));
+});
 
 chrome.commands.onCommand.addListener((command, tab) => {
   if (command !== 'toggle-captions' || tab?.id === undefined) return;

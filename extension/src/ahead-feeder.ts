@@ -71,7 +71,8 @@ export class AheadFeeder {
 
   constructor(
     private readonly send: (command: AheadCommand) => void,
-    private readonly show: (event: Upcoming['event'], seconds: number) => void,
+    /** `seconds` is how long the line will still be heard. */
+    private readonly show: (event: Upcoming['event'], seconds: number, line: { at: number; end: number }) => void,
     /** Reads a part of a plain sound file from its address. */
     private readonly readRange: (url: string, start: number, length: number) => Promise<FilePart>,
     /** The player's present sound began before it could be read. */
@@ -130,7 +131,8 @@ export class AheadFeeder {
     const cueStart = Math.max(0, startSeconds - EARLY_SECONDS);
     const showUntilEnd = () => {
       const { video } = this.current ?? {};
-      this.show(event, video ? (endSeconds - video.currentTime) / video.playbackRate : 0);
+      const seconds = video ? (endSeconds - video.currentTime) / video.playbackRate : 0;
+      this.show(event, seconds, { at: startSeconds, end: endSeconds });
     };
     const video = this.current?.stream === stream ? this.current.video : undefined;
     if (improved) {

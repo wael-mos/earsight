@@ -21,7 +21,7 @@ This file replaces the original blueprint. Where the two differ, this one wins.
 - No native binaries, tray apps or native messaging.
 - No processing tabs. Capture and inference live in the offscreen document.
 - No unbounded buffering. Every chunk is at most 8 s and the inference queue is bounded.
-- The captured tab always stays audible. The one exception is protected music whose player cannot run fast: it starts after 9 s of silence. The viewer can turn that off.
+- The captured tab always stays audible, unless the viewer turns on "Keep captioned tabs silent". Then the tab is muted in the browser before the capture, which hears it at full strength all the same (measured in Chrome 159 on 2026-12-30: a peak of 0.5 muted and not muted), and stays muted after a stop, so that no sound breaks out. Only tabs that Earsight muted are unmuted again. The one other exception is protected music whose player cannot run fast: it starts after 9 s of silence. The viewer can turn that off.
 
 ## 2. Phase 0 results
 
@@ -187,7 +187,7 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 - The hot path is driven by audio events, never by timers or `requestAnimationFrame`.
 - The stream ID is requested first thing in the popup click or shortcut handler, because Chrome requires a fresh user gesture.
 - Service-worker state is kept in `chrome.storage.session`; Chrome stops idle workers after about 30 s.
-- Capture is stopped on every exit path, so the tab is never left muted.
+- Capture is stopped on every exit path, so the tab is never left without its sound, unless the viewer chose silence.
 - The content script is injected with `chrome.scripting` on Start and again after a same-site page load. `activeTab` access ends when the tab moves to another site, so the popup then asks for Start again.
 - The content script is built as a classic script and the worklet as a separate file.
 
@@ -251,7 +251,9 @@ Downloads stream to OPFS, resume after interruption, are checked against SHA-256
 - A caption that does not fit is shown in pages. It starts at the page the viewer has not read live yet, and the last page never gives way to the next live words unseen. Japanese, Chinese, Thai and other scripts without spaces break between words found by the browser.
 - A new colour or dash means another person. Less than a second of speech is only compared with the voices known so far and never becomes a new one, an unknown voice gets the viewer's own text colour, and a new video starts without the old voices. A live caption waits at most 0.6 s to learn who says which part.
 - On upright video the text size follows the width. Light text has a dark edge, so that it stays readable without a background. Captions move up while the browser's own controls show, and the page's own caption tracks are hidden while there are captions to take their place.
-- A scrollable history of recent captions, capped in length, for lines the viewer missed. It holds final captions only.
+- A list of what was said, for lines the viewer missed: with times, a search, and saving as text or subtitles. It holds final captions only, at most 5,000, and stays until the page is closed or loaded again, also after a stop. Nothing is stored unless the viewer saves a file.
+- A click on a time jumps there, but only in the video that is in the player now. Protected music has no times, because its player runs ahead of what is heard. Live lines of players in frames have none either, because nobody can tell which player said them.
+- Live times come from the capture clock and a log of what the player did, not from the latency: a phrase that is cut has ended long before it is captioned, which put its time 1.75 s off (2026-12-30). They were at most 0.30 s off in the test.
 - Someone who cannot hear the audio cannot tell when a caption is wrong, so the overlay says so: low-confidence text is marked by more than colour alone, skipped audio leaves a visible marker, and a notice appears when captions fall behind.
 - Site adapters are small and optional. YouTube's hides the native captions and keeps the bar above the player controls. Another site gets one only when the generic overlay is not good enough there.
 

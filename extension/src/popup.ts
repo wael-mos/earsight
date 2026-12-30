@@ -1,7 +1,7 @@
 import { coveredSites, siteToAsk } from './ahead-sites.ts';
 import { loadState, type EngineState } from './engine-state.ts';
 import { LANGUAGES } from './languages.ts';
-import { describeError, type BackgroundCommand, type Reply } from './messages.ts';
+import { describeError, type BackgroundCommand, type PageCommand, type Reply } from './messages.ts';
 import { downloadBytes, MODELS, modelsFor, type ModelName } from './models.ts';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type Settings } from './settings.ts';
 
@@ -21,6 +21,7 @@ const lines = find<HTMLSelectElement>('lines');
 const markSpeakers = find<HTMLInputElement>('markSpeakers');
 const everySite = find<HTMLInputElement>('everySite');
 const playProtectedLate = find<HTMLInputElement>('playProtectedLate');
+const silent = find<HTMLInputElement>('silent');
 
 const names = new Intl.DisplayNames(undefined, { type: 'language' });
 const gigabytes = (name: ModelName) => downloadBytes(modelsFor(name, undefined)) / 1e9;
@@ -61,6 +62,14 @@ function showState(next: EngineState): void {
     next.skippedSeconds === 0 ? '' : `${Math.round(next.skippedSeconds)} s could not be captioned.`,
   ];
   find('stats').textContent = facts.join(' ').trim();
+  void showReadButton();
+}
+
+const askPage = <T>(command: PageCommand) => chrome.tabs.sendMessage<PageCommand, T>(tab!.id!, command, { frameId: 0 });
+
+/** The page keeps what was said, also after captions stopped. One that was never captioned does not answer. */
+async function showReadButton(): Promise<void> {
+  find('said').hidden = !(await askPage<boolean>({ target: 'page', type: 'has-lines' }).catch(() => false));
 }
 
 function showSettings(settings: Settings): void {
@@ -73,6 +82,7 @@ function showSettings(settings: Settings): void {
   lines.value = String(settings.lines);
   markSpeakers.checked = settings.markSpeakers;
   playProtectedLate.checked = settings.playProtectedLate;
+  silent.checked = settings.silent;
   const sample = document.querySelector<HTMLElement>('#preview span')!;
   sample.style.fontSize = `${settings.textSize * 3.6}px`;
   sample.style.color = settings.textColor;
@@ -133,6 +143,11 @@ toggle.onclick = async () => {
     toggle.disabled = false;
   }
 };
+find('read').onclick = () => {
+  // The keyboard belongs to the page once this popup is closed.
+  askPage({ target: 'page', type: 'read-lines' }).then(() => window.close(), showProblem);
+};
+
 /** Sound files often come from other sites, such as Bandcamp's, which no question about one site could foresee. */
 const EVERY_SITE = ['https://*/*', 'http://*/*'];
 everySite.checked = await chrome.permissions.contains({ origins: EVERY_SITE });
@@ -160,8 +175,9 @@ backgroundColor.oninput = () => void change({ backgroundColor: backgroundColor.v
 lines.onchange = () => void change({ lines: Number(lines.value) });
 markSpeakers.onchange = () => void change({ markSpeakers: markSpeakers.checked });
 playProtectedLate.onchange = () => void change({ playProtectedLate: playProtectedLate.checked });
+silent.onchange = () => void change({ silent: silent.checked });
 find('reset').onclick = () => {
-  const { model: _model, language: _language, playProtectedLate: _late, ...appearance } = DEFAULT_SETTINGS;
+  const { model: _model, language: _language, playProtectedLate: _late, silent: _silent, ...appearance } = DEFAULT_SETTINGS;
   void change(appearance);
 };
 

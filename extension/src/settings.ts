@@ -18,6 +18,8 @@ export interface Settings {
   offset: { x: number; y: number };
   /** Whether music protected by DRM is played late, so that its captions come before it. */
   playProtectedLate: boolean;
+  /** Whether the captured tab is kept from the speakers. */
+  silent: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -31,6 +33,7 @@ export const DEFAULT_SETTINGS: Settings = {
   markSpeakers: true,
   offset: { x: 0, y: 0 },
   playProtectedLate: true,
+  silent: false,
 };
 
 export async function loadSettings(): Promise<Settings> {

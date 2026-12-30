@@ -9,6 +9,9 @@
     <button id="toggle" type="button">Start captions</button>
     <p id="status" role="status"></p>
     <progress id="progress" max="1" hidden></progress>
+    <p id="said" class="note" hidden>
+      <button id="read" class="link" type="button">Read what was said</button>
+    </p>
 
     <label class="row">
       Spoken language
@@ -22,6 +25,11 @@
       Caption model
       <select id="model"></select>
     </label>
+    <label class="row">
+      Keep captioned tabs silent
+      <input id="silent" type="checkbox">
+    </label>
+    <p class="note">Earsight still gets the sound, you hear nothing. A tab stays muted after you stop.</p>
     <label class="row">
       Read ahead on every site
       <input id="everySite" type="checkbox">
