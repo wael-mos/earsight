@@ -10,7 +10,7 @@ Earsight is a free, open-source extension for Chrome and other Chromium browsers
 
 It is made for two things:
 
-- **Following what you cannot hear.** Earsight is built with deaf and hard-of-hearing people in mind, for the videos, streams and podcasts that come without captions. It shows its doubts, because you may have no way to check the sound: `(?)` marks text that may be wrong, and `[3 s not captioned]` marks a gap.
+- **Following what you cannot hear.** Earsight is built with deaf and hard-of-hearing people in mind, for the videos, streams and podcasts that come without captions. It shows its doubts, because you may have no way to check the sound: `(?)` marks text that may be wrong, and `[3 s not captioned]` marks a gap. It can caption a tab while keeping it silent, and lists what was said, to search, save or read again.
 - **Singing along.** Most captions give up when the music starts. Earsight finds the voice under the music, takes the music out and captions the words. On YouTube and some other music sites, the lines appear just before they are sung.
 
 Earsight has not been tested with deaf and hard-of-hearing people yet, so please do not rely on it for anything important. If you are deaf or hard of hearing, [your feedback](https://github.com/wael-mos/earsight/issues) is what the project needs most.
@@ -53,7 +53,7 @@ You can mute a video that Earsight reads ahead, and its captions go on. Elsewher
 
 The first time you start captions on another site, Chrome asks whether Earsight may read it. If a song was already playing when you started captions, that song is captioned live. Reload the page, or wait for the next song.
 
-Two switches in the popup:
+Three switches in the popup:
 
 - **Keep captioned tabs silent**, off at first, gives you captions without any sound, on every site. The tab stays muted after you stop, so nothing suddenly gets loud. Turn the switch off to hear it again.
 - **Read ahead on every site**, off at first, allows all sites at once. Sites that play plain sound files, such as Audiomack and Bandcamp, need it.
@@ -78,6 +78,19 @@ Wrong words in the whole recording, measured on an RTX 5080:
 The speech clips were measured in a test build on 2026-12-23, everything from the talk show on down on 2026-12-26 and 27. The pieces of broadcasts begin and end in the middle of sentences, so their numbers are too high.
 
 So clear speech is close to exact. When people talk over each other, much of what the second one says is missing. In songs about one word in five is still wrong or missing. Heavily processed vocals, such as the vocal chops in Fred again.. songs, are mostly missed.
+
+## Privacy
+
+The sound is turned into text on your own computer and is never recorded or sent anywhere. There is no account, no tracking and no advertising. The only thing Earsight downloads for itself is its caption models, from Hugging Face. [PRIVACY.md](PRIVACY.md) has the details and explains each permission.
+
+## Help test it
+
+The two reports that help most:
+
+- **From another graphics card:** which one, whether captions start, and how far they are behind the voice.
+- **From people who are deaf or hard of hearing:** what is hard to read, what is missing, and whether you would use it.
+
+[Open an issue](https://github.com/wael-mos/earsight/issues), with a link and the time in the video if something looked wrong.
 
 ## How it works
 
