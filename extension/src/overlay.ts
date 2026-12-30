@@ -900,7 +900,9 @@ export class Overlay {
     document.addEventListener('fullscreenchange', () => this.raise(), { signal });
     addEventListener('resize', place, { signal });
     addEventListener('scroll', place, { signal, passive: true, capture: true });
-    if (!this.adapter) {
+    // Nothing tells when the button to skip an advert comes, some seconds into it.
+    if (this.adapter) document.addEventListener('timeupdate', place, { signal, capture: true });
+    else {
       document.addEventListener('pointermove', (event) => this.followPointer(event), { signal, passive: true, capture: true });
       for (const type of ['play', 'pause'] as const) document.addEventListener(type, place, { signal, capture: true });
     }

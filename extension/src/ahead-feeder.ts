@@ -131,6 +131,8 @@ export class AheadFeeder {
     const cueStart = Math.max(0, startSeconds - EARLY_SECONDS);
     const showUntilEnd = () => {
       const { video } = this.current ?? {};
+      // YouTube plays the next video in the same player, whose jump to 0 can begin the first line of the one before again.
+      if (video && video.currentSrc !== name) return;
       const seconds = video ? (endSeconds - video.currentTime) / video.playbackRate : 0;
       this.show(event, seconds, { at: startSeconds, end: endSeconds });
     };

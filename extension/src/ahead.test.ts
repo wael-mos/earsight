@@ -814,6 +814,20 @@ describe('AheadFeeder', () => {
     expect(readsAhead({}, false, false)).toBe(true);
   });
 
+  test('a line does not come again over the next video in the same player', () => {
+    const { feeder, video, cues, shown, download, play, line } = open();
+    feeder.start();
+    download(20);
+    play();
+    line(0);
+    const [cue] = cues;
+    cue!.onenter();
+    expect(shown).toEqual(['0']);
+    video.currentSrc = 'next';
+    cue!.onenter();
+    expect(shown).toEqual(['0']);
+  });
+
   test('a muted player that was refused is quiet until it is heard', () => {
     const { feeder, cues, download, happen, play, playTo, line, news } = open({ muted: true });
     feeder.start();
